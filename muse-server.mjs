@@ -70,7 +70,7 @@ function mcpChatOut(r) {
 export function buildServer() {
   const server = new McpServer({
     name: 'muse',
-    version: '0.2.2',
+    version: '0.2.3',
     instructions: [
       'Muse web bridge: one shared browser, actions are serialized — do not parallelize.',
       'Call muse_status first; if loggedIn=false, muse_login opens a headed Chrome window for the user to sign in.',

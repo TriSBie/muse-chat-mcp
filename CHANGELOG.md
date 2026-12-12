@@ -4,6 +4,34 @@ All notable changes to this fork are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow SemVer-like
 0.x milestones (breaking changes may occur in minor bumps while pre-1.0).
 
+## [0.2.3] — 2026-12-12
+
+### Fixed
+- Chat turns no longer hang when Muse has already answered: Stop /
+  approval / error detection now requires the elements to be *visible*
+  (hidden mounted elements previously blocked the settle condition
+  indefinitely).
+- Long-stable escape: if the reply text has not changed for 12s while
+  streaming was in progress (e.g. Muse keeps working in the background
+  after answering), the turn returns what it has flagged
+  `settledWhileStreaming` instead of waiting for the full deadline.
+- Reply identity locks onto the first new assistant bubble, so proactive
+  Muse messages appended to the main thread during a turn can no longer
+  be captured as the reply.
+
+## [0.2.3] — 2026-12-12
+
+### Fixed
+- Turns no longer hang when Muse has already answered: Stop/approval/
+  error detection requires the elements to be visible (hidden mounted
+  elements previously blocked settling indefinitely), and a reply whose
+  text is stable for 12s while streaming returns flagged
+  `settledWhileStreaming` instead of waiting for the full deadline.
+- Reply capture now anchors to the assistant bubble immediately after
+  our own user message, so cold-load baseline miscounts and proactive
+  Muse messages appended during a turn can no longer be captured as
+  the reply (caught live by selfcheck: previous-turn token returned).
+
 ## [0.2.2] — 2026-12-12
 
 ### Added

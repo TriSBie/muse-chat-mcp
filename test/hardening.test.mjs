@@ -618,12 +618,14 @@ test('evaluate tick uses observer snapshot, returns timings/pollStats and cleans
   const fakeDoc = {
     body: { isConnected: true },
     querySelector: (s) => {
-      if (s === SELECTORS.stopButton) return state.stop ? { innerText: '' } : null
+      if (s === SELECTORS.stopButton) return state.stop ? { innerText: '', getClientRects: () => [{}] } : null
       if (s === SELECTORS.editor) return { innerText: '' }
       return null
     },
     querySelectorAll: (s) => (s === SELECTORS.assistant ? (state.show ? [el] : []) : []),
   }
+  globalThis.getComputedStyle = () => ({ display: 'block', visibility: 'visible' })
+  t.after(() => { delete globalThis.getComputedStyle })
   let observer = null
   class FakeObserver {
     constructor(cb) { this.cb = cb }
@@ -778,16 +780,17 @@ test('_ensureThreadRows clicks the Side chats toggle when rows are absent', asyn
 test('_museCapSync direct read surfaces approval text', async (t) => {
   const el = { innerText: 'hello', textContent: 'hello' }
   globalThis.window = {}
+  globalThis.getComputedStyle = () => ({ display: 'block', visibility: 'visible' })
   globalThis.document = {
     querySelectorAll: (s) => (s === SELECTORS.assistant ? [el] : []),
     querySelector: (s) => {
-      if (s === SELECTORS.approvalStack) return { innerText: 'Muse wants to send an email', textContent: '' }
+      if (s === SELECTORS.approvalStack) return { innerText: 'Muse wants to send an email', textContent: '', getClientRects: () => [{}] }
       return null
     },
     body: { isConnected: true },
   }
   globalThis.MutationObserver = class { observe() {} disconnect() {} }
-  t.after(() => { delete globalThis.window; delete globalThis.document; delete globalThis.MutationObserver })
+  t.after(() => { delete globalThis.window; delete globalThis.document; delete globalThis.MutationObserver; delete globalThis.getComputedStyle })
   const snap = _museCapSync({ sel: SELECTORS, before: 0, install: false })
   assert.equal(snap.approval, true)
   assert.match(snap.approvalText, /send an email/)
@@ -851,6 +854,55 @@ test('MUSE_DEFAULT_CHAT fills target only when none explicit and not newThread',
   assert.equal(seen.chat, 'explicit')
   await local.chat('hi', { newThread: true })
   assert.equal(seen.chat, undefined)
+})
+
+test('long-stable text escapes the settle wait while Stop stays visible (legacy path)', async (t) => {
+  const raw = 'LONGSTABLE-1'
+  let assistantCalls = 0
+  const page = {
+    url: () => 'https://muse.ai/',
+    keyboard: { press: async () => {}, insertText: async () => {}, type: async () => {} },
+    locator: (selector) => {
+      if (selector === SELECTORS.assistant) {
+        return {
+          count: async () => (assistantCalls++ === 0 ? 0 : 1),
+          last: () => ({ innerText: async () => raw }),
+          evaluateAll: async (fn, start) => fn([{ innerText: raw }], start),
+        }
+      }
+      if (selector === SELECTORS.editor) return { first: () => ({ click: async () => {} }) }
+      if (selector === SELECTORS.stopButton) return { count: async () => 1 }
+      return { count: async () => 0 }
+    },
+  }
+  t.mock.method(driver, 'requirePage', async () => page)
+  t.mock.method(driver, 'gotoApp', async () => {})
+  t.mock.method(driver, 'waitForComposer', async () => {})
+  t.mock.method(driver, 'composerText', async () => '')
+  t.mock.method(globalThis, 'setTimeout', (fn) => { fn(); return 0 })
+  let clock = 0
+  t.mock.method(Date, 'now', () => clock += 500)
+  const result = await driver.chat('test prompt')
+  assert.equal(result.reply, 'LONGSTABLE-1')
+  assert.equal(result.settledWhileStreaming, true)
+  assert.equal(!!result.timedOut, false)
+})
+
+test('_museCapSync anchors the reply to the bubble after our user message', async (t) => {
+  const msg = (role, text) => ({ innerText: text, textContent: text, getAttribute: () => role, getClientRects: () => [{}] })
+  const msgs = [msg('assistant', 'OLD-REPLY'), msg('user', 'our prompt'), msg('assistant', 'NEW-REPLY')]
+  globalThis.window = {}
+  globalThis.getComputedStyle = () => ({ display: 'block', visibility: 'visible' })
+  globalThis.document = {
+    body: { isConnected: true },
+    querySelector: () => null,
+    querySelectorAll: (s) => (s === SELECTORS.message ? msgs : s === SELECTORS.assistant ? msgs.filter((m) => m.getAttribute('data-message-role') === 'assistant') : []),
+  }
+  globalThis.MutationObserver = class { observe() {} disconnect() {} }
+  t.after(() => { delete globalThis.window; delete globalThis.document; delete globalThis.MutationObserver; delete globalThis.getComputedStyle })
+  const snap = _museCapSync({ sel: SELECTORS, before: 0, install: false })
+  assert.equal(snap.anchoredIndex, 1)
+  assert.equal(snap.anchoredText, 'NEW-REPLY')
 })
 
 test('second shim on same port degrades without crashing the process', async (t) => {

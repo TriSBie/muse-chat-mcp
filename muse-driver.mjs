@@ -106,6 +106,30 @@ function stripUsageSuffix(text) {
 // NOTE: this function is serialized by Playwright and runs in the page — it
 // must stay self-contained (no references to Node-side helpers).
 export function _museCapSync({ sel, before = 0, install = false, countOnly = false }) {
+  // Reply identity anchor: the assistant bubble immediately following the
+  // LAST user bubble in DOM order. Counts/baselines can be off while a long
+  // transcript is still rendering on cold load (caught live: the previous
+  // reply was captured instead of the new one); the anchor cannot drift
+  // that way because our own user bubble only exists after dispatch.
+  const anchorOf = (allMsgs, assistants) => {
+    try {
+      const ordByEl = new Map()
+      let ord = -1
+      for (const el of allMsgs) {
+        if (el.getAttribute?.('data-message-role') === 'assistant') ordByEl.set(el, ++ord)
+      }
+      for (let i = allMsgs.length - 1; i >= 0; i--) {
+        if (allMsgs[i].getAttribute?.('data-message-role') !== 'user') continue
+        for (let j = i + 1; j < allMsgs.length; j++) {
+          if (allMsgs[j].getAttribute?.('data-message-role') === 'assistant') {
+            return { anchoredIndex: ordByEl.get(allMsgs[j]) ?? -1, anchoredText: allMsgs[j].innerText || allMsgs[j].textContent || '' }
+          }
+        }
+        return { anchoredIndex: -1, anchoredText: null }
+      }
+    } catch { /* fall through */ }
+    return { anchoredIndex: -1, anchoredText: null }
+  }
   try {
     const rootOk = () => !!(window.__museCapRoot && window.__museCapRoot.isConnected)
     if (install || !window.__museCapObs || !rootOk()) {
@@ -118,13 +142,19 @@ export function _museCapSync({ sel, before = 0, install = false, countOnly = fal
             const a = [...document.querySelectorAll(sel.assistant)]
             const errEl = document.querySelector(sel.errorNotice)
             const apprEl = document.querySelector(sel.approvalStack)
+            // Presence in the DOM is not enough: the stop/approval/error
+            // elements can stay mounted while hidden. Count only visible
+            // ones, or the settle loop waits for a signal that never comes.
+            const vis = (el) => !!el && el.getClientRects().length > 0
+              && getComputedStyle(el).display !== 'none' && getComputedStyle(el).visibility !== 'hidden'
             window.__museCap = {
               texts: a.map((e) => e.innerText || e.textContent || ''),
               count: a.length,
-              stop: !!document.querySelector(sel.stopButton),
-              error: errEl ? (errEl.innerText || errEl.textContent || 'assistant error') : null,
-              approval: !!apprEl,
-              approvalText: apprEl ? ((apprEl.innerText || apprEl.textContent || '').trim().slice(0, 500) || null) : null,
+              stop: vis(document.querySelector(sel.stopButton)),
+              error: vis(errEl) ? (errEl.innerText || errEl.textContent || 'assistant error') : null,
+              approval: vis(apprEl),
+              approvalText: vis(apprEl) ? ((apprEl.innerText || apprEl.textContent || '').trim().slice(0, 500) || null) : null,
+              ...anchorOf([...document.querySelectorAll(sel.message)], a),
             }
           } catch {}
         }
@@ -138,19 +168,22 @@ export function _museCapSync({ sel, before = 0, install = false, countOnly = fal
     }
     const cap = window.__museCap
     if (cap && rootOk() && Array.isArray(cap.texts)) {
-      return { stop: cap.stop ? 1 : 0, count: cap.count, texts: countOnly ? [] : cap.texts.slice(before), error: cap.error || null, approval: !!cap.approval, approvalText: cap.approvalText || null, observer: true }
+      return { stop: cap.stop ? 1 : 0, count: cap.count, texts: countOnly ? [] : cap.texts.slice(before), error: cap.error || null, approval: !!cap.approval, approvalText: cap.approvalText || null, anchoredIndex: cap.anchoredIndex ?? -1, anchoredText: countOnly ? null : (cap.anchoredText || null), observer: true }
     }
   } catch {}
   const assistants = [...document.querySelectorAll(sel.assistant)]
   const errEl = document.querySelector(sel.errorNotice)
   const apprEl = document.querySelector(sel.approvalStack)
+  const vis = (el) => !!el && el.getClientRects().length > 0
+    && getComputedStyle(el).display !== 'none' && getComputedStyle(el).visibility !== 'hidden'
   return {
-    stop: document.querySelector(sel.stopButton) ? 1 : 0,
+    stop: vis(document.querySelector(sel.stopButton)) ? 1 : 0,
     count: assistants.length,
     texts: countOnly ? [] : assistants.slice(before).map((e) => e.innerText || e.textContent || ''),
-    error: errEl ? (errEl.innerText || errEl.textContent || 'assistant error') : null,
-    approval: !!apprEl,
-    approvalText: apprEl ? ((apprEl.innerText || apprEl.textContent || '').trim().slice(0, 500) || null) : null,
+    error: vis(errEl) ? (errEl.innerText || errEl.textContent || 'assistant error') : null,
+    approval: vis(apprEl),
+    approvalText: vis(apprEl) ? ((apprEl.innerText || apprEl.textContent || '').trim().slice(0, 500) || null) : null,
+    ...anchorOf([...document.querySelectorAll(sel.message)], assistants),
     observer: false,
   }
 }
@@ -161,7 +194,10 @@ function _museComposerTick(sel) {
   const ed = document.querySelector(sel.editor)
   let text = ''
   if (ed) text = typeof ed.value === 'string' ? ed.value : (ed.innerText || ed.textContent || '')
-  return { text: text || '', stop: document.querySelector(sel.stopButton) ? 1 : 0 }
+  const stopEl = document.querySelector(sel.stopButton)
+  const stopVisible = !!stopEl && stopEl.getClientRects().length > 0
+    && getComputedStyle(stopEl).display !== 'none' && getComputedStyle(stopEl).visibility !== 'hidden'
+  return { text: text || '', stop: stopVisible ? 1 : 0 }
 }
 
 const stableJSON = (v) => JSON.stringify(v, (_key, value) => value && typeof value === 'object' && !Array.isArray(value)
@@ -590,7 +626,7 @@ export class MuseDriver {
     if (approval) {
       try { approvalText = ((await page.locator(SELECTORS.approvalStack).first().innerText()).trim().slice(0, 500)) || null } catch { /* ignore */ }
     }
-    return { stop, count: n, texts, error, approval, approvalText, observer: false }
+    return { stop, count: n, texts, error, approval, approvalText, anchoredIndex: -1, anchoredText: null, observer: false }
   }
 
   // After setInputFiles the app consumes the input immediately and renders a
@@ -784,6 +820,8 @@ export class MuseDriver {
     let timedOut = false
     let usage
     let approvalText = null
+    let settledWhileStreaming = false
+    let anchoredSeen = false
 
     while (Date.now() < deadline) {
       pollStats.ticks++
@@ -792,11 +830,27 @@ export class MuseDriver {
       if (snap.approvalText) approvalText = snap.approvalText
       if (stop > 0) started = true
       const n = snap.count
-      if (n > before) {
+      const hasAnchor = typeof snap.anchoredIndex === 'number' && snap.anchoredIndex >= 0
+      if (hasAnchor) anchoredSeen = true
+      if (n > before || hasAnchor) {
         if (timings.first_assistant_seen === undefined) mark('first_assistant_seen')
-        const raw = snap.texts.at(-1) ?? ''
-        usage = parseUsage(raw) || usage
-        const txt = stripUsageSuffix(raw)
+        // Reply identity, strongest first: (1) the assistant bubble anchored
+        // right after OUR user bubble — immune to baseline miscounts during
+        // cold transcript loads and to proactive Muse messages appended
+        // later; (2) fallback: first new bubble by count, superseded only
+        // when the last bubble visibly continues it.
+        let txt
+        if (hasAnchor) {
+          const rawA = snap.anchoredText ?? ''
+          usage = parseUsage(rawA) || usage
+          txt = stripUsageSuffix(rawA) || lastText
+        } else {
+          const firstTxt = stripUsageSuffix(snap.texts[0] ?? '')
+          const lastTxt = stripUsageSuffix(snap.texts.at(-1) ?? '')
+          txt = lastTxt.startsWith(firstTxt) ? lastTxt : firstTxt
+          usage = parseUsage(lastTxt.startsWith(firstTxt) ? (snap.texts.at(-1) ?? '') : (snap.texts[0] ?? '')) || usage
+          if (anchoredSeen && lastText) txt = lastText
+        }
         if (txt !== lastText) {
           lastText = txt
           stableSince = Date.now()
@@ -813,6 +867,11 @@ export class MuseDriver {
         // streaming start (Stop button) and it is now gone, with a new
         // assistant bubble present. Without ever seeing Stop, stay patient.
         if (stop === 0 && ((started && idle >= 300) || (!started && idle > 2500))) { mark('settled'); break }
+        // Long-stable escape: Muse can keep Stop visible for background
+        // work (media, browser tasks) long after the visible answer is
+        // complete. If the reply text has not changed for 12s, return what
+        // we have flagged instead of hanging until the deadline.
+        if (started && idle >= 12000) { settledWhileStreaming = true; mark('settled'); break }
       }
       if (snap.error) {
         this.lastError = redactError(snap.error)
@@ -833,7 +892,7 @@ export class MuseDriver {
     )
     usage = parseUsage(rawItems.at(-1) || '') || usage
     const items = rawItems.map(stripUsageSuffix).filter(Boolean)
-    const reply = stripUsageSuffix(items.length ? items[items.length - 1] : lastText)
+    const reply = stripUsageSuffix(anchoredSeen && lastText ? lastText : (items.length ? (items.at(-1).startsWith(items[0]) ? items.at(-1) : items[0]) : lastText))
     const needsApproval = (await p.locator(SELECTORS.approvalStack).count()) > 0
     if (await p.locator(SELECTORS.errorNotice).count()) {
       this.lastError = redactError(await p.locator(SELECTORS.errorNotice).first().innerText().catch(() => 'assistant error'))
@@ -860,6 +919,7 @@ export class MuseDriver {
       ...(this.lastError ? { error: this.lastError } : {}),
       ...(timedOut ? { timedOut: true } : {}),
       ...(needsApproval ? { needsApproval: true, ...(approvalText ? { approvalText } : {}) } : {}),
+      ...(settledWhileStreaming ? { settledWhileStreaming: true } : {}),
     }
   }
 
