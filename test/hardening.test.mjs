@@ -350,7 +350,7 @@ test('POST rejects non-JSON media types before driver work', async (t) => {
 
 test('health returns only the public service identity and boolean readiness fields', async (t) => {
   const request = shimRequest(t)
-  t.mock.method(driver, 'status', async () => ({ browserRunning: true, loggedIn: true, composerReady: false,
+  t.mock.method(driver, 'statusSnapshot', async () => ({ browserRunning: true, loggedIn: true, composerReady: false,
     viewerId: 'private', profileDir: 'private', url: 'https://muse.ai/?token=secret' }))
   const res = await request(undefined, {}, { method: 'GET', url: '/health' })
   const { version } = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url)))
@@ -709,6 +709,70 @@ test('readChat enforces count + total-char budget inside the page', async (t) =>
   assert.equal(long.messages.length, 1)
   assert.equal(long.messages[0].text.length, 2000)
   assert.equal(long.messages[0].truncated, true)
+})
+
+test('_gotoChecked rejects a redirect outside the app origin', async (t) => {
+  let current = 'https://muse.ai/'
+  const page = {
+    url: () => current,
+    goto: async () => { current = 'https://evil.example/phish' },
+  }
+  t.mock.method(driver, 'requirePage', async () => page)
+  await assert.rejects(
+    () => driver.openChat('https://muse.ai/thread/123e4567-e89b-12d3-a456-426614174000'),
+    /outside the configured MUSE_URL origin/,
+  )
+})
+
+test('waitForComposer uses waitForFunction for aria-busy, not locator polls', async (t) => {
+  let getAttributeCalls = 0
+  let waitForFunctionCalls = 0
+  const page = {
+    locator: (selector) => ({
+      first: () => ({
+        waitFor: async () => {},
+        getAttribute: async () => { getAttributeCalls++; return 'true' },
+      }),
+    }),
+    waitForFunction: async (fn, arg) => {
+      waitForFunctionCalls++
+      assert.equal(arg, SELECTORS.composerRoot)
+      globalThis.document = { querySelector: () => ({ getAttribute: () => 'false' }) }
+      try { assert.equal(fn(arg), true) } finally { delete globalThis.document }
+    },
+  }
+  t.mock.method(driver, 'requirePage', async () => page)
+  await driver.waitForComposer()
+  assert.equal(waitForFunctionCalls, 1)
+  assert.equal(getAttributeCalls, 0)
+})
+
+test('statusSnapshot serves cached health without queueing a probe', async (t) => {
+  driver.ctx = {}
+  driver.page = { isClosed: () => false, url: () => 'https://muse.ai/thread/1' }
+  driver._statusCache = { browserRunning: true, url: 'https://muse.ai/', loggedIn: true, viewerId: 'v1', composerReady: true, profileDir: 'P', headless: false }
+  t.after(() => { driver.ctx = null; driver.page = null; driver._statusCache = null })
+  t.mock.method(driver, 'checkAuth', async () => { throw new Error('must not probe') })
+  const s = await driver.statusSnapshot()
+  assert.equal(s.loggedIn, true)
+  assert.equal(s.url, 'https://muse.ai/thread/1')
+  assert.equal(s.composerReady, true)
+})
+
+test('_ensureThreadRows clicks the Side chats toggle when rows are absent', async (t) => {
+  const local = new MuseDriver()
+  let waits = 0
+  let clicked = false
+  const fakeButton = { getAttribute: () => 'Side chats', textContent: '', click: () => { clicked = true } }
+  globalThis.document = { querySelectorAll: (s) => (s === 'button' ? [fakeButton] : []) }
+  t.after(() => { delete globalThis.document })
+  const page = {
+    waitForFunction: async () => { waits++; if (waits === 1) throw new Error('timeout: no rows yet') },
+    evaluate: async (fn) => fn(SELECTORS.threadRow),
+  }
+  await local._ensureThreadRows(page)
+  assert.equal(clicked, true)
+  assert.equal(waits, 2)
 })
 
 test('second shim on same port degrades without crashing the process', async (t) => {

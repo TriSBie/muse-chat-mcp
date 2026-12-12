@@ -21,11 +21,14 @@
  *   -h, --help              show this help
  */
 import { spawn } from 'node:child_process'
+import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const SERVER = path.join(__dirname, 'muse-server.mjs')
+let VERSION = null
+try { VERSION = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version || null } catch {}
 
 const argv = process.argv.slice(2)
 const opt = { model: 'muse-spark-1.3', timeout: 180000, stream: true, json: false, newThread: false, system: '', files: [], chat: undefined, listChats: false, read: undefined, query: undefined, media: undefined, download: false, dir: undefined }
@@ -84,6 +87,9 @@ async function healthy() {
     if (!r.ok) throw new Error(`Shim health returned HTTP ${r.status}; check MUSE_SHIM_TOKEN and the listener at ${ORIGIN}`)
     const health = await r.json()
     if (health.service !== 'muse-chat-mcp') throw new Error('Refusing an unrelated HTTP listener: /health service must be muse-chat-mcp')
+    if (VERSION && health.version && health.version !== VERSION) {
+      process.stderr.write(`[muse-cli] WARNING: shim version ${health.version} differs from CLI version ${VERSION}; behavior may differ — restart the shim from this checkout if unexpected.\n`)
+    }
     return true
   } catch (err) {
     if (err.cause?.code === 'ECONNREFUSED') return false
@@ -100,7 +106,8 @@ async function ensureShim() {
     throw new Error(`No shim at ${BASE}. Start it: node muse-server.mjs --serve-only`)
   }
   process.stderr.write(`[muse-cli] starting shim (${SERVER}) ...\n`)
-  child = spawn(process.execPath, [SERVER, '--serve-only'], { cwd: __dirname, stdio: 'ignore' })
+  // inherit stdout/stderr so shim bind/token failures are visible instead of silent
+  child = spawn(process.execPath, [SERVER, '--serve-only'], { cwd: __dirname, stdio: ['ignore', 'inherit', 'inherit'] })
   const deadline = Date.now() + 30000
   while (Date.now() < deadline) {
     if (child.exitCode !== null) throw new Error(`Shim exited with code ${child.exitCode}; check MUSE_SHIM_TOKEN, MUSE_SHIM_HOST and MUSE_SHIM_PORT`)

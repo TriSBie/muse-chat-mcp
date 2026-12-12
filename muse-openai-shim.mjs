@@ -379,8 +379,10 @@ export function startShim({ port = PORT, host = HOST, env = process.env } = {}) 
 
     try {
       if (req.method === 'GET' && (url === '/health' || url === '/')) {
+        // Snapshot, not status(): /health must answer while a chat occupies
+        // the serial queue, instead of waiting behind it for minutes.
         let st = { browserRunning: false, loggedIn: false }
-        try { st = await driver.status() } catch {}
+        try { st = await driver.statusSnapshot() } catch {}
         res.writeHead(200, { 'Content-Type': 'application/json' })
         return res.end(JSON.stringify({ ok: true, service: 'muse-chat-mcp', version: VERSION,
           loggedIn: !!st.loggedIn, composerReady: !!st.composerReady, browserRunning: !!st.browserRunning }))
@@ -405,7 +407,7 @@ export function startShim({ port = PORT, host = HOST, env = process.env } = {}) 
       if (req.method === 'GET' && url === '/v1/muse/chat') {
         const params = new URL(req.url, 'http://localhost').searchParams
         const target = params.get('target')
-        const data = await driver.readChat(Number(params.get('max')) || 100, { chat: target && /^\d+$/.test(target) ? Number(target) : target })
+        const data = await driver.readChat(Number(params.get('max')) || 20, { chat: target && /^\d+$/.test(target) ? Number(target) : target })
         res.writeHead(200, { 'Content-Type': 'application/json' })
         return res.end(JSON.stringify(data))
       }

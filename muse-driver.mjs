@@ -172,6 +172,7 @@ export class MuseDriver {
     this._queue = Promise.resolve()
     this._operations = new Map()
     this._capPage = null
+    this._statusCache = null
   }
 
   /** Serialize browser actions (one window = one action at a time). */
@@ -211,12 +212,22 @@ export class MuseDriver {
       this.ctx = this.browser.contexts()[0] || (await this.browser.newContext())
     }
 
+    const assertLoopbackCDP = (raw) => {
+      let u
+      try { u = new URL(raw) } catch { throw new Error('MUSE_CDP must be a valid loopback URL (e.g. http://127.0.0.1:9222)') }
+      if (!['127.0.0.1', 'localhost', '::1'].includes(u.hostname)) {
+        throw new Error('Refusing non-loopback MUSE_CDP endpoint: a remote CDP port would hand this logged-in browser to whoever reaches it')
+      }
+      return u.href
+    }
+
     if (process.env.MUSE_CDP) {
       // Escape hatch: attach to a Chrome you already started with
       //   chrome.exe --remote-debugging-port=9222
       // Reuses all your existing logins; the driver will not own the browser.
+      const cdpUrl = assertLoopbackCDP(process.env.MUSE_CDP)
       try {
-        await attachCDP(process.env.MUSE_CDP)
+        await attachCDP(cdpUrl)
       } catch (e) {
         this.browser = null
         this.ctx = null
@@ -226,19 +237,31 @@ export class MuseDriver {
       try {
         this.ctx = await launchPersistent()
       } catch (e) {
-        // The profile is probably locked by an already-running Chrome (e.g. one
-        // started with --remote-debugging-port=9222). Attach to it instead of
-        // failing; only if nothing is listening on the CDP port do we rethrow.
+        // The profile is probably locked by an already-running Chrome. We do
+        // NOT silently attach to whatever happens to listen on 9222: that
+        // could be a different browser/profile, and the driver would then
+        // navigate and type into the wrong window. Opt in explicitly with
+        // MUSE_CDP_FALLBACK=1 (and preferably a Chrome on this profile).
         const msg = String((e && e.message) || e)
         if (!/singleton|lock|profile|already running|browser is already/i.test(msg)) throw e
-        try {
-          await attachCDP('http://127.0.0.1:9222')
-        } catch {
+        if (process.env.MUSE_CDP_FALLBACK === '1') {
+          console.error('[muse-driver] WARNING: profile locked; attaching to CDP at 127.0.0.1:9222 because MUSE_CDP_FALLBACK=1. This attaches to whatever browser listens there.')
+          try {
+            await attachCDP('http://127.0.0.1:9222')
+          } catch {
+            throw new Error(
+              `Could not open the Muse Chrome profile (${PROFILE_DIR}): it is locked by ` +
+                `another Chrome window, and no debugger is listening on 127.0.0.1:9222. ` +
+                `Close the Chrome window using this profile, or restart it with ` +
+                `--remote-debugging-port=9222 and set MUSE_CDP=http://127.0.0.1:9222.`,
+            )
+          }
+        } else {
           throw new Error(
             `Could not open the Muse Chrome profile (${PROFILE_DIR}): it is locked by ` +
-              `another Chrome window, and no debugger is listening on 127.0.0.1:9222. ` +
-              `Close the Chrome window using this profile, or restart it with ` +
-              `--remote-debugging-port=9222 and set MUSE_CDP=http://127.0.0.1:9222.`,
+              `another Chrome window. Close the Chrome window using this profile, or ` +
+              `start that Chrome with --remote-debugging-port=9222 and set MUSE_CDP=http://127.0.0.1:9222. ` +
+              `(Set MUSE_CDP_FALLBACK=1 to attach to 127.0.0.1:9222 automatically.)`,
           )
         }
       }
@@ -256,10 +279,20 @@ export class MuseDriver {
     return this.page
   }
 
+  // Navigate, then verify the FINAL origin (post-redirect). Sending is
+  // already guarded before Enter; this closes the read paths (list/read/
+  // media) against a lookalike page steered by a redirect after goto.
+  async _gotoChecked(p, url) {
+    await p.goto(url, { waitUntil: 'domcontentloaded', timeout: LAUNCH_TIMEOUT })
+    if (!this._isAppOrigin(p.url())) {
+      throw new Error('Refusing to continue: navigation landed outside the configured MUSE_URL origin')
+    }
+  }
+
   async gotoApp() {
     const p = await this.requirePage()
     if (!this._isAppOrigin(p.url())) {
-      await p.goto(this.appUrl.href, { waitUntil: 'domcontentloaded', timeout: LAUNCH_TIMEOUT })
+      await this._gotoChecked(p, this.appUrl.href)
     }
     return p
   }
@@ -315,11 +348,12 @@ export class MuseDriver {
     const running = this.isRunning()
     const url = running ? this.page.url() : null
     if (!running) {
-      return { browserRunning: false, url: null, loggedIn: false, composerReady: false, profileDir: PROFILE_DIR, headless: HEADLESS }
+      this._statusCache = { browserRunning: false, url: null, loggedIn: false, composerReady: false, profileDir: PROFILE_DIR, headless: HEADLESS }
+      return this._statusCache
     }
     const auth = await this.checkAuth()
     const composerReady = await this.hasComposer()
-    return {
+    this._statusCache = {
       browserRunning: true,
       url,
       loggedIn: auth.ok,
@@ -328,6 +362,19 @@ export class MuseDriver {
       profileDir: PROFILE_DIR,
       headless: HEADLESS,
     }
+    return this._statusCache
+  }
+
+  // Queue-free snapshot for the HTTP /health endpoint: health must answer
+  // even while a chat occupies the serial queue for minutes. Fields come
+  // from the last full status()/successful chat, with liveness recomputed.
+  async statusSnapshot() {
+    if (!this.isRunning()) {
+      return { browserRunning: false, url: null, loggedIn: false, composerReady: false, profileDir: PROFILE_DIR, headless: HEADLESS }
+    }
+    const c = this._statusCache
+    if (c) return { ...c, browserRunning: true, url: this.page?.url() || c.url || null }
+    return { browserRunning: true, url: this.page?.url() || null, loggedIn: false, composerReady: false, profileDir: PROFILE_DIR, headless: HEADLESS }
   }
 
   /** Open the app and, if needed, wait for the user to complete Meta login. */
@@ -340,26 +387,51 @@ export class MuseDriver {
     const deadline = Date.now() + timeoutMs
     while (Date.now() < deadline) {
       const auth = await this.checkAuth()
-      if (auth.ok) return { loggedIn: true, viewerId: auth.viewerId || null }
+      if (auth.ok) {
+        this._statusCache = { browserRunning: true, url: this.page?.url() || null, loggedIn: true, viewerId: auth.viewerId || null, composerReady: true, profileDir: PROFILE_DIR, headless: HEADLESS }
+        return { loggedIn: true, viewerId: auth.viewerId || null }
+      }
       await sleep(2000)
     }
     return { loggedIn: false, hint: 'Complete the Meta sign-in in the opened Chrome window, then call muse_login again or muse_status.' }
   }
 
+  // Wait until the target thread is actually usable after a click/navigation:
+  // composer present and not busy, and either the URL changed or messages are
+  // present (same-thread reopen). Falls back to the old fixed sleep on pages
+  // without waitForFunction (test fakes), and proceeds after its own timeout
+  // rather than hanging — waitForComposer + origin checks still follow.
+  async _waitThreadSettled(p, hrefBefore) {
+    if (typeof p.waitForFunction === 'function') {
+      try {
+        await p.waitForFunction(({ href, sel }) => {
+          const root = document.querySelector(sel.composerRoot)
+          const ed = document.querySelector(sel.editor)
+          const busy = root?.getAttribute('aria-busy') === 'true'
+          const anyMsg = !!document.querySelector(sel.message)
+          return !!ed && !busy && (location.href !== href || anyMsg)
+        }, { href: hrefBefore, sel: SELECTORS }, { timeout: 4000 })
+        return
+      } catch { /* fall through to bounded legacy wait */ }
+    }
+    await sleep(1200)
+  }
+
   async _newChat() {
     const p = await this.requirePage()
     await this.gotoApp()
+    const hrefBefore = p.url()
     // Prefer the app's own "New side chat" control (reliable); fall back to the home composer.
     try {
       const btn = p.getByRole('button', { name: /new side chat/i })
       if (await btn.count()) {
         await btn.first().click({ timeout: 5000 })
-        await sleep(1200)
+        await this._waitThreadSettled(p, hrefBefore)
         await this.waitForComposer()
         return { ok: true, url: p.url() }
       }
     } catch { /* fall through */ }
-    await p.goto(this.appUrl.href, { waitUntil: 'domcontentloaded', timeout: LAUNCH_TIMEOUT })
+    await this._gotoChecked(p, this.appUrl.href)
     await this.waitForComposer()
     return { ok: true, url: p.url() }
   }
@@ -430,15 +502,24 @@ export class MuseDriver {
   async waitForComposer(timeoutMs = 90000) {
     const p = await this.requirePage()
     await p.locator(SELECTORS.editor).first().waitFor({ state: 'visible', timeout: timeoutMs })
-    // wait until not busy (aria-busy on composer root)
+    // Wait until not busy (aria-busy on composer root). A single in-page
+    // waitForFunction replaces the 250ms locator poll; the 15s budget and
+    // the "give up quietly" behaviour are unchanged.
     const root = p.locator(SELECTORS.composerRoot).first()
     try {
       await root.waitFor({ state: 'visible', timeout: 10000 })
-      const start = Date.now()
-      while (Date.now() - start < 15000) {
-        const busy = await root.getAttribute('aria-busy')
-        if (busy !== 'true') break
-        await sleep(250)
+      if (typeof p.waitForFunction === 'function') {
+        await p.waitForFunction((sel) => {
+          const r = document.querySelector(sel)
+          return !r || r.getAttribute('aria-busy') !== 'true'
+        }, SELECTORS.composerRoot, { timeout: 15000 }).catch(() => {})
+      } else {
+        const start = Date.now()
+        while (Date.now() - start < 15000) {
+          const busy = await root.getAttribute('aria-busy')
+          if (busy !== 'true') break
+          await sleep(250)
+        }
       }
     } catch {
       /* composer root optional */
@@ -679,6 +760,10 @@ export class MuseDriver {
       try { onDelta(reply) } catch { /* ignore */ }
     }
 
+    // Refresh the queue-free health snapshot from what this run proved:
+    // the browser served a reply, so it is running and logged in.
+    this._statusCache = { browserRunning: true, url: p.url(), loggedIn: !this.lastError, viewerId: this._statusCache?.viewerId || null, composerReady: true, profileDir: PROFILE_DIR, headless: HEADLESS }
+
     return {
       reply,
       messages: items,
@@ -794,10 +879,36 @@ export class MuseDriver {
     return this._serial(() => this._listChats(query))
   }
 
+  // Thread rows only render while the "Side chats" panel is open (observed
+  // live: rows appear/disappear with panel state, which is why listChats
+  // used to flake between 0 and dozens). Wait for rows; if none arrive,
+  // click the panel toggle (exact "Side chats" button) and wait again.
+  async _ensureThreadRows(p) {
+    if (typeof p.waitForFunction === 'function') {
+      try {
+        await p.waitForFunction((sel) => document.querySelectorAll(sel).length > 0, SELECTORS.threadRow, { timeout: 2000 })
+        return
+      } catch { /* panel may be closed; try the toggle below */ }
+      try {
+        await p.evaluate((sel) => {
+          const btns = [...document.querySelectorAll('button')]
+          const label = (b) => (b.getAttribute('aria-label') || b.textContent || '').replace(/\s+/g, ' ').trim()
+          const b = btns.find((x) => /^side chats$/i.test(label(x)))
+            || btns.find((x) => /side chats/i.test(label(x)) && !/new|option/i.test(label(x)))
+          b?.click()
+          return !!b
+        }, SELECTORS.threadRow)
+        await p.waitForFunction((sel) => document.querySelectorAll(sel).length > 0, SELECTORS.threadRow, { timeout: 2000 }).catch(() => {})
+      } catch { /* fall through with whatever rows exist */ }
+    } else {
+      await sleep(400)
+    }
+  }
+
   async _listChats(query) {
     const p = await this.requirePage()
     await this.gotoApp()
-    await sleep(400)
+    await this._ensureThreadRows(p)
     let chats = await p.locator(SELECTORS.threadRow).evaluateAll((els) =>
       els.map((el, index) => ({
         index,
@@ -825,11 +936,13 @@ export class MuseDriver {
 
   async _openChat(target) {
     const p = await this.requirePage()
+    const hrefBefore = typeof p.url === 'function' ? p.url() : ''
     if (target === null || target === undefined || target === '') {
       await this.gotoApp()
     } else if (typeof target === 'number') {
       if (!Number.isInteger(target) || target < 0) throw new Error('chat index must be a non-negative integer')
       await this.gotoApp()
+      await this._ensureThreadRows(p)
       const row = p.locator(SELECTORS.threadRow).nth(target)
       if (!(await row.count())) throw new Error(`chat index ${target} out of range`)
       await row.click()
@@ -841,17 +954,18 @@ export class MuseDriver {
         if (url.protocol !== 'https:' || url.origin !== this.appUrl.origin || url.username || url.password || !/^\/thread\/[^/]+\/?$/.test(url.pathname)) {
           throw new Error('Target must be an HTTPS thread URL on the configured MUSE_URL origin')
         }
-        await p.goto(url.href, { waitUntil: 'domcontentloaded', timeout: LAUNCH_TIMEOUT })
+        await this._gotoChecked(p, url.href)
       } else if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)) {
-        await p.goto(new URL(`/thread/${s}`, this.appUrl).href, { waitUntil: 'domcontentloaded', timeout: LAUNCH_TIMEOUT })
+        await this._gotoChecked(p, new URL(`/thread/${s}`, this.appUrl).href)
       } else {
         await this.gotoApp()
+        await this._ensureThreadRows(p)
         const row = p.locator(SELECTORS.threadRow, { hasText: s }).first()
         if (!(await row.count())) throw new Error('no chat matching the requested target')
         await row.click()
       }
     }
-    await sleep(1200)
+    await this._waitThreadSettled(p, hrefBefore)
     await this.waitForComposer()
     return { ok: true, url: p.url() }
   }
@@ -1011,6 +1125,7 @@ export class MuseDriver {
   }
 
   async _close() {
+    this._statusCache = null
     if (this.browser) {
       // CDP-attached: disconnect only, never kill the user's browser.
       await this.browser.close().catch(() => {})

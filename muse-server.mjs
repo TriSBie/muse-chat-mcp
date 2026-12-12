@@ -30,11 +30,21 @@ import { startShim } from './muse-openai-shim.mjs'
 
 const log = (...a) => console.error('[muse-mcp]', ...a)
 const asText = (obj) => ({ content: [{ type: 'text', text: JSON.stringify(obj, null, 2) }] })
-const wrap = (fn) => async (args) => {
+// OpenCode sends _meta["ai.opencode/sessionID"] on tools/call (direct and
+// Code Mode). It is an opaque correlation id — used here only to remember
+// which Muse thread each OpenCode session last touched, for diagnostics.
+// Never an auth or routing key, and absent for non-OpenCode clients.
+const sessionThreads = new Map()
+const wrap = (fn) => async (args, extra) => {
+  const sessionId = extra?._meta?.['ai.opencode/sessionID'] || null
   try {
-    return asText(await fn(args || {}))
+    const result = await fn(args || {})
+    if (sessionId && result && typeof result === 'object' && result.threadUrl) {
+      sessionThreads.set(sessionId, result.threadUrl)
+    }
+    return asText(result)
   } catch (err) {
-    log('tool error:', redactError(err))
+    log(`tool error${sessionId ? ` session=${sessionId}` : ''}:`, redactError(err))
     return { isError: true, content: [{ type: 'text', text: `Muse error: ${redactError(err)}` }] }
   }
 }
@@ -241,6 +251,16 @@ async function main() {
     } else if (args.includes('--serve-only')) throw new Error('--serve-only requires MUSE_SHIM_PORT between 1 and 65535')
   }
 
+  const shutdown = async () => {
+    await driver.close().catch(() => {})
+    process.exit(0)
+  }
+  // Both modes own a browser: signal handlers must be registered before the
+  // serve-only branch returns, or a killed shim orphans its Chrome and locks
+  // the profile for the next launch.
+  process.on('SIGINT', shutdown)
+  process.on('SIGTERM', shutdown)
+
   if (args.includes('--serve-only')) {
     startShimIfEnabled()
     return // keep the process alive on the HTTP listener only
@@ -252,12 +272,6 @@ async function main() {
   log('muse MCP server ready on stdio')
   startShimIfEnabled()
 
-  const shutdown = async () => {
-    await driver.close().catch(() => {})
-    process.exit(0)
-  }
-  process.on('SIGINT', shutdown)
-  process.on('SIGTERM', shutdown)
   process.stdin.on('close', shutdown)
 }
 
