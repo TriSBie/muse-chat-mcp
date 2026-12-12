@@ -55,6 +55,18 @@ account access. MCP-only is the safe default example; HTTP requires a token.
 
 ## Install
 
+From npm (as an MCP server in OpenCode, no clone needed — note the `-p`
+package flag and the `muse-mcp` bin name):
+
+```jsonc
+"muse": {
+  "type": "local",
+  "command": ["npx", "-y", "-p", "muse-chat-mcp", "muse-mcp"]
+}
+```
+
+From source:
+
 ```bash
 git clone https://github.com/TriSBie/muse-chat-mcp.git
 cd muse-chat-mcp
