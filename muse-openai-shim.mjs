@@ -25,7 +25,12 @@
  * ------------------------------------------------------------------
  */
 import http from 'node:http'
-import { driver } from './muse-driver.mjs'
+import fs from 'node:fs'
+import { createHash, timingSafeEqual } from 'node:crypto'
+import { pathToFileURL } from 'node:url'
+import { driver, redactError } from './muse-driver.mjs'
+
+const { version: VERSION } = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
 
 const PORT = Number(process.env.MUSE_SHIM_PORT || 8787)
 const HOST = process.env.MUSE_SHIM_HOST || '127.0.0.1'
@@ -56,7 +61,7 @@ function textOf(content) {
 
 function buildPrompt(body) {
   const messages = Array.isArray(body.messages) ? body.messages : []
-  const system = messages.filter((m) => m.role === 'system').map((m) => textOf(m.content)).filter(Boolean).join('\n\n')
+  const system = messages.filter((m) => m.role === 'system' || m.role === 'developer').map((m) => textOf(m.content)).filter(Boolean).join('\n\n')
 
   // Send the latest user (or tool-result) message as a plain message. Roleplay-style
   // role markers ("### USER"/"### ASSISTANT") make Muse push back with "that's a fake
@@ -125,7 +130,10 @@ function collectFiles(body) {
   const out = []
   if (Array.isArray(body.files)) for (const f of body.files) if (f) out.push(f)
   const messages = Array.isArray(body.messages) ? body.messages : []
-  for (const m of messages) {
+  // Thread history is already in Muse. Reattaching files from earlier turns is
+  // not equivalent to OpenAI history replay and can send stale/private files.
+  const latest = messages.slice().reverse().find((m) => m.role === 'user' || m.role === 'tool')
+  for (const m of latest ? [latest] : []) {
     if (!Array.isArray(m.content)) continue
     for (const part of m.content) {
       if (!part || typeof part === 'string') continue
@@ -154,7 +162,6 @@ const sseHeaders = (res) => {
     'Cache-Control': 'no-cache, no-transform',
     Connection: 'keep-alive',
     'X-Accel-Buffering': 'no',
-    'Access-Control-Allow-Origin': '*',
   })
 }
 const chunk = (id, model, created, delta, finish = null) =>
@@ -164,15 +171,31 @@ const chunk = (id, model, created, delta, finish = null) =>
   })}\n\n`
 
 function sendError(res, status, message, type = 'invalid_request_error', code = null, param = null) {
-  const body = JSON.stringify({ error: { message, type, param, code } })
-  if (res.headersSent) { try { res.end() } catch {} return }
-  res.writeHead(status, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' })
+  const body = JSON.stringify({ error: { message: redactError(message), type, param, code } })
+  if (res.headersSent) {
+    try { res.end(`event: error\ndata: ${body}\n\n`) } catch {}
+    return
+  }
+  res.writeHead(status, { 'Content-Type': 'application/json' })
   res.end(body)
+}
+
+function terminalError(r) {
+  if (r.needsApproval) return Object.assign(new Error('Muse requires human approval in the browser; the reply is incomplete'), { statusCode: 409, code: 'approval_required' })
+  if (r.timedOut) return Object.assign(new Error('Muse reply timed out; retry only with the same idempotency key to avoid duplicate sends'), { statusCode: 504, code: 'muse_timeout' })
+  if (r.error) return Object.assign(new Error(`Muse error: ${redactError(r.error)}`), { statusCode: 502, code: 'muse_error' })
+  return null
+}
+
+function usageFor(r, prompt) {
+  if (r.usage) return r.usage
+  const prompt_tokens = approxTokens(prompt), completion_tokens = approxTokens(r.reply)
+  return { prompt_tokens, completion_tokens, total_tokens: prompt_tokens + completion_tokens }
 }
 
 // ---------------------------------------------------------------- handler
 
-async function handleChat(req, res, body) {
+async function handleChat(req, res, body, allowPromptTools) {
   if (!body || typeof body !== 'object') return sendError(res, 400, 'Invalid request body')
   if (!body.model) return sendError(res, 400, 'Missing required field: model', 'invalid_request_error', null, 'model')
   if (!Array.isArray(body.messages) || !body.messages.length) {
@@ -180,38 +203,55 @@ async function handleChat(req, res, body) {
   }
 
   const model = String(body.model)
+  if (!MODEL_IDS.includes(model)) return sendError(res, 404, 'Unknown model alias', 'invalid_request_error', 'model_not_found', 'model')
+  if (body.messages.some((m) => !m || typeof m !== 'object')) return sendError(res, 400, 'Invalid messages')
   const id = rid()
   const created = now()
-  const timeoutMs = Number(req.headers['x-muse-timeout-ms']) || DEFAULT_TIMEOUT_MS
-  // Default: continue the current Muse thread and rely on the full transcript we send.
+  const timeoutMs = req.headers['x-muse-timeout-ms'] === undefined ? DEFAULT_TIMEOUT_MS : Number(req.headers['x-muse-timeout-ms'])
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > 1800000) return sendError(res, 400, 'x-muse-timeout-ms must be between 1 and 1800000')
+  // Default: continue the current Muse thread; only the latest turn is sent.
   // Send header `x-muse-thread: new` to start a fresh thread instead.
   const newThread = req.headers['x-muse-thread'] === 'new'
-  const prompt = buildPrompt(body)
-  const wantTools = Array.isArray(body.tools) && body.tools.length > 0 && body.tool_choice !== 'none'
+  const hasTools = Array.isArray(body.tools) && body.tools.length > 0 && body.tool_choice !== 'none'
+  if (hasTools && !allowPromptTools) log('tools ignored: prompt injection is disabled (MUSE_ALLOW_PROMPT_TOOLS=1 to opt in)')
+  const prompt = buildPrompt(allowPromptTools ? body : { ...body, tools: [] })
+  const wantTools = hasTools && allowPromptTools
   const stream = body.stream === true
   const files = collectFiles(body)
   let chat = req.headers['x-muse-chat'] !== undefined ? req.headers['x-muse-chat'] : body.chat
+  if (chat !== undefined && chat !== null && typeof chat !== 'string' && (typeof chat !== 'number' || !Number.isInteger(chat) || chat < 0)) return sendError(res, 400, 'chat must be a title, thread URL, id or non-negative integer index')
   if (typeof chat === 'string') {
     const s = chat.trim()
     if (!s) chat = undefined
     else if (/^\d+$/.test(s)) chat = Number(s)
   }
 
-  log(`chat model=${model} stream=${stream} tools=${wantTools} files=${files.length} target=${chat !== undefined ? chat : 'current'} promptChars=${prompt.length}`)
+  if (!prompt && !files.length) return sendError(res, 400, 'prompt is empty')
+  const operationId = req.headers['idempotency-key']
+  if (operationId !== undefined && (typeof operationId !== 'string' || !operationId.trim() || operationId.length > 256)) {
+    return sendError(res, 400, 'Invalid Idempotency-Key', 'invalid_request_error', 'invalid_idempotency_key')
+  }
+  log(`chat model=${model} stream=${stream} tools=${wantTools} files=${files.length} targetChars=${chat === undefined ? 0 : String(chat).length} promptChars=${prompt.length}`)
 
   try {
     let finishReason = 'stop'
     if (stream) {
-      sseHeaders(res)
       let closed = false
       res.on('close', () => { closed = true })
       const write = (s) => { if (!closed) { try { res.write(s) } catch { closed = true } } }
-      write(chunk(id, model, created, { role: 'assistant', content: '' }))
+      const onReady = () => {
+        if (closed || res.headersSent) return
+        sseHeaders(res)
+        write(chunk(id, model, created, { role: 'assistant', content: '' }))
+      }
+      let r
 
       if (wantTools) {
         // Buffer so we can decide tool_calls vs content before emitting.
-        const r = await driver.chat(prompt, { timeoutMs, newThread, files, chat })
-        if (r.error) throw new Error(r.error)
+        r = await driver.chat(prompt, { timeoutMs, newThread, files, chat, model, operationId, onReady })
+        const failure = terminalError(r)
+        if (failure) throw failure
+        onReady()
         const calls = parseToolCalls(r.reply)
         if (calls && calls.length) {
           const deltas = calls.map((c, i) => ({
@@ -226,22 +266,26 @@ async function handleChat(req, res, body) {
         }
       } else {
         let emitted = ''
-        const r = await driver.chatStream(prompt, {
-          timeoutMs, newThread, files, chat,
+        r = await driver.chatStream(prompt, {
+          timeoutMs, newThread, files, chat, model, operationId, onReady,
           onDelta: (full) => {
-            const next = full.startsWith(emitted) ? full.slice(emitted.length) : full
+            if (!full.startsWith(emitted)) return // Never duplicate a rewritten draft.
+            const next = full.slice(emitted.length)
             emitted = full
             if (next) write(chunk(id, model, created, { content: next }))
           },
         })
-        if (r.error && !emitted) throw new Error(r.error)
+        const failure = terminalError(r)
+        if (failure) throw failure
+        onReady()
+        if (r.reply && r.reply.startsWith(emitted) && r.reply !== emitted) write(chunk(id, model, created, { content: r.reply.slice(emitted.length) }))
       }
 
       write(chunk(id, model, created, {}, finishReason))
       if (body.stream_options && body.stream_options.include_usage) {
         write(`data: ${JSON.stringify({
           id, object: 'chat.completion.chunk', created, model, choices: [],
-          usage: { prompt_tokens: approxTokens(prompt), completion_tokens: 0, total_tokens: approxTokens(prompt) },
+          usage: usageFor(r, prompt),
         })}\n\n`)
       }
       write('data: [DONE]\n\n')
@@ -250,27 +294,24 @@ async function handleChat(req, res, body) {
     }
 
     // Non-streaming
-    const r = await driver.chat(prompt, { timeoutMs, newThread, files, chat })
-    if (r.error && !r.reply) throw new Error(r.error)
+    const r = await driver.chat(prompt, { timeoutMs, newThread, files, chat, model, operationId })
+    const failure = terminalError(r)
+    if (failure) throw failure
     const calls = wantTools ? parseToolCalls(r.reply) : null
 
     const message = calls && calls.length
       ? { role: 'assistant', content: null, tool_calls: calls }
       : { role: 'assistant', content: r.reply || '' }
 
-    res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' })
+    res.writeHead(200, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify({
       id, object: 'chat.completion', created, model,
       choices: [{ index: 0, message, finish_reason: calls && calls.length ? 'tool_calls' : 'stop' }],
-      usage: {
-        prompt_tokens: approxTokens(prompt),
-        completion_tokens: approxTokens(r.reply),
-        total_tokens: approxTokens(prompt) + approxTokens(r.reply),
-      },
+      usage: usageFor(r, prompt),
     }))
   } catch (err) {
-    log('error:', err && err.message)
-    sendError(res, 502, `Muse error: ${err && err.message ? err.message : String(err)}`, 'api_error')
+    log('error:', redactError(err))
+    sendError(res, err.statusCode || 502, err.statusCode ? redactError(err) : `Muse error: ${redactError(err)}`, 'api_error', err.code || 'muse_error')
   }
 }
 
@@ -278,38 +319,75 @@ async function handleChat(req, res, body) {
 
 function readBody(req, limit = 8 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
-    let data = ''
+    const chunks = []
+    let size = 0
     req.on('data', (c) => {
-      data += c
-      if (data.length > limit) { reject(new Error('request body too large')); req.destroy() }
+      size += Buffer.byteLength(c)
+      if (size > limit) { reject(Object.assign(new Error('request body too large'), { statusCode: 413 })); return }
+      chunks.push(Buffer.from(c))
     })
-    req.on('end', () => resolve(data))
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
     req.on('error', reject)
   })
 }
 
-export function startShim({ port = PORT, host = HOST } = {}) {
+const isLoopback = (host) => ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(host.toLowerCase())
+const allowedHostHeader = (host) => typeof host === 'string' && /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i.test(host)
+
+export function startShim({ port = PORT, host = HOST, env = process.env } = {}) {
+  const insecure = env.MUSE_SHIM_ALLOW_INSECURE === '1'
+  const token = env.MUSE_SHIM_TOKEN || ''
+  if ((!/^[\x21-\x7e]{32,1024}$/.test(token)) && !insecure) {
+    throw new Error('Shim requires MUSE_SHIM_TOKEN (32–1024 printable non-space characters). Generate one with node -e "console.log(require(\'crypto\').randomBytes(32).toString(\'hex\'))"; or use MUSE_SHIM_PORT=0 for MCP-only. MUSE_SHIM_ALLOW_INSECURE=1 is for local tests/dev only.')
+  }
+  if (!isLoopback(host) && !insecure) throw new Error('MUSE_SHIM_HOST must be loopback; remote binding requires explicit MUSE_SHIM_ALLOW_INSECURE=1')
+  if (insecure) log('WARNING: MUSE_SHIM_ALLOW_INSECURE=1 bypasses token authentication and permits non-loopback binding; never use with private sessions on a shared network')
+  const tokenDigest = createHash('sha256').update(token).digest()
+  const origins = new Set((env.MUSE_SHIM_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean).map((s) => {
+    const url = new URL(s)
+    if (!['https:', 'http:'].includes(url.protocol) || url.origin !== s) throw new Error('MUSE_SHIM_ORIGINS must contain exact HTTP(S) origins, comma-separated (no path or trailing slash)')
+    return s
+  }))
   const server = http.createServer(async (req, res) => {
     const url = (req.url || '').split('?')[0]
+    if (!allowedHostHeader(req.headers.host)) return sendError(res, 403, 'Host header must be loopback', 'permission_error', 'invalid_host')
+    const origin = req.headers.origin
+    if (origin !== undefined && !origins.has(origin)) return sendError(res, 403, 'Browser Origin is not allowed', 'permission_error', 'origin_not_allowed')
+    if (origin) {
+      res.setHeader('Access-Control-Allow-Origin', origin)
+      res.setHeader('Vary', 'Origin')
+    }
+    // Browser preflight carries no Bearer token. It returns only CORS metadata;
+    // every actual route below, including /health and unknown paths, requires it.
     if (req.method === 'OPTIONS') {
+      if (!origin) return sendError(res, 403, 'Preflight requires an allowed Origin')
       res.writeHead(204, {
-        'Access-Control-Allow-Origin': '*',
         'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
-        'Access-Control-Allow-Headers': '*',
+        'Access-Control-Allow-Headers': 'Authorization,Content-Type,Idempotency-Key,X-Muse-Chat,X-Muse-Thread,X-Muse-Timeout-Ms',
       })
       return res.end()
+    }
+    const match = typeof req.headers.authorization === 'string' && req.headers.authorization.match(/^Bearer ([^\s]+)$/i)
+    const suppliedDigest = createHash('sha256').update(match ? match[1] : '').digest()
+    if (!insecure && !timingSafeEqual(tokenDigest, suppliedDigest)) {
+      res.setHeader('WWW-Authenticate', 'Bearer')
+      return sendError(res, 401, 'A valid Bearer token is required', 'authentication_error', 'invalid_api_key')
+    }
+    if (req.method === 'POST' && !/^application\/json(?:\s*;|\s*$)/i.test(req.headers['content-type'] || '')) {
+      return sendError(res, 415, 'POST requires Content-Type: application/json', 'invalid_request_error', 'unsupported_media_type')
     }
 
     try {
       if (req.method === 'GET' && (url === '/health' || url === '/')) {
         let st = { browserRunning: false, loggedIn: false }
         try { st = await driver.status() } catch {}
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' })
-        return res.end(JSON.stringify({ ok: true, ...st, models: MODEL_IDS }))
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        return res.end(JSON.stringify({ ok: true, service: 'muse-chat-mcp', version: VERSION,
+          loggedIn: !!st.loggedIn, composerReady: !!st.composerReady, browserRunning: !!st.browserRunning }))
       }
 
       if (req.method === 'GET' && url === '/v1/models') {
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' })
+        res.writeHead(200, { 'Content-Type': 'application/json' })
         return res.end(JSON.stringify({
           object: 'list',
           data: MODEL_IDS.map((m) => ({ id: m, object: 'model', created: 0, owned_by: 'muse' })),
@@ -320,16 +398,15 @@ export function startShim({ port = PORT, host = HOST } = {}) {
       if (req.method === 'GET' && url === '/v1/muse/chats') {
         const params = new URL(req.url, 'http://localhost').searchParams
         const data = await driver.listChats(params.get('query') || undefined)
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' })
+        res.writeHead(200, { 'Content-Type': 'application/json' })
         return res.end(JSON.stringify(data))
       }
 
       if (req.method === 'GET' && url === '/v1/muse/chat') {
         const params = new URL(req.url, 'http://localhost').searchParams
         const target = params.get('target')
-        if (target) await driver.openChat(/^\d+$/.test(target) ? Number(target) : target)
-        const data = await driver.readChat(Number(params.get('max')) || 100)
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' })
+        const data = await driver.readChat(Number(params.get('max')) || 100, { chat: target && /^\d+$/.test(target) ? Number(target) : target })
+        res.writeHead(200, { 'Content-Type': 'application/json' })
         return res.end(JSON.stringify(data))
       }
 
@@ -338,7 +415,7 @@ export function startShim({ port = PORT, host = HOST } = {}) {
         const target = params.get('target')
         const download = params.get('download') === '1' || params.get('download') === 'true'
         const data = await driver.chatMedia(target || undefined, { download, dir: params.get('dir') || undefined })
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' })
+        res.writeHead(200, { 'Content-Type': 'application/json' })
         return res.end(JSON.stringify(data))
       }
 
@@ -346,13 +423,13 @@ export function startShim({ port = PORT, host = HOST } = {}) {
         const raw = await readBody(req)
         let body
         try { body = JSON.parse(raw || '{}') } catch { return sendError(res, 400, 'Invalid JSON body') }
-        return handleChat(req, res, body)
+        return handleChat(req, res, body, env.MUSE_ALLOW_PROMPT_TOOLS === '1')
       }
 
       sendError(res, 404, `Unknown route: ${req.method} ${url}`, 'invalid_request_error')
     } catch (err) {
-      log('unhandled:', err && err.message)
-      sendError(res, 500, String(err && err.message || err), 'internal_error')
+      log('unhandled:', redactError(err))
+      sendError(res, err.statusCode || 500, redactError(err), 'internal_error')
     }
   })
 
@@ -362,7 +439,7 @@ export function startShim({ port = PORT, host = HOST } = {}) {
   return server
 }
 
-const isMain = process.argv[1] && import.meta.url === new URL(`file://${process.argv[1].replace(/\\/g, '/')}`).href
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href
 if (isMain || process.argv.includes('--standalone')) {
-  startShim()
+  try { startShim() } catch (err) { log('fatal:', redactError(err)); process.exitCode = 1 }
 }

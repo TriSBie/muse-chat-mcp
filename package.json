@@ -19,23 +19,37 @@
   ],
   "license": "MIT",
   "author": "duclm1x1",
-  "homepage": "https://github.com/duclm1x1/Muse-Chat-MCP#readme",
+  "homepage": "https://github.com/TriSBie/muse-chat-mcp#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/duclm1x1/Muse-Chat-MCP.git"
+    "url": "git+https://github.com/TriSBie/muse-chat-mcp.git"
   },
   "bugs": {
-    "url": "https://github.com/duclm1x1/Muse-Chat-MCP/issues"
+    "url": "https://github.com/TriSBie/muse-chat-mcp/issues"
   },
   "bin": {
     "muse-mcp": "muse-server.mjs",
     "muse": "muse-cli.mjs"
   },
+  "files": [
+    "muse-server.mjs",
+    "muse-driver.mjs",
+    "muse-openai-shim.mjs",
+    "muse-cli.mjs",
+    "README.md",
+    "LICENSE",
+    "NOTICE.md",
+    "SECURITY.md",
+    "ARCHITECTURE.md",
+    "docs/POLICY.md",
+    "examples/"
+  ],
   "scripts": {
     "start": "node muse-server.mjs",
     "muse": "node muse-cli.mjs",
     "selftest": "node muse-server.mjs --self-test",
-    "dump": "node muse-server.mjs --dump-dom"
+    "dump": "node muse-server.mjs --dump-dom",
+    "test": "node --test test/"
   },
   "engines": {
     "node": ">=18"

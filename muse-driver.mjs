@@ -25,6 +25,8 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import os from 'node:os'
+import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -45,8 +47,15 @@ export const SELECTORS = {
 }
 
 const APP_URL = process.env.MUSE_URL || 'https://muse.ai/'
-const PROFILE_DIR =
-  process.env.MUSE_PROFILE_DIR || path.join(__dirname, '.muse-profile')
+export function resolveProfileDir({ env = process.env, platform = process.platform, home = os.homedir(), repoDir = __dirname } = {}) {
+  if (env.MUSE_PROFILE_DIR) return path.resolve(env.MUSE_PROFILE_DIR)
+  const legacy = path.join(repoDir, '.muse-profile')
+  if (fs.existsSync(legacy) && fs.statSync(legacy).isDirectory()) return legacy
+  const dataDir = platform === 'win32' ? (env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'))
+    : (env.XDG_DATA_HOME || path.join(home, '.local', 'share'))
+  return path.join(dataDir, 'muse-chat-mcp', 'profile')
+}
+const PROFILE_DIR = resolveProfileDir()
 const HEADLESS = process.env.MUSE_HEADLESS === '1'
 const CHANNEL = process.env.MUSE_CHANNEL || 'chrome'
 const LAUNCH_TIMEOUT = Number(process.env.MUSE_LAUNCH_TIMEOUT_MS || 60000)
@@ -56,19 +65,121 @@ const LAUNCH_TIMEOUT = Number(process.env.MUSE_LAUNCH_TIMEOUT_MS || 60000)
 const STREAM_QUIET_MS = Number(process.env.MUSE_STREAM_QUIET_MS || 600)
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+const OPERATION_TTL_MS = 5 * 60 * 1000
 
-class MuseDriver {
-  constructor() {
+// Do not expose signed URL queries (or URL credentials) through errors/logs.
+export function redactError(value) {
+  return String(value?.message || value).replace(/(?:https?|wss?):\/\/[^\s<>"']+/gi, (raw) => {
+    try {
+      const url = new URL(raw)
+      url.username = ''; url.password = ''
+      if (url.search) url.search = '?[REDACTED]'
+      if (url.hash) url.hash = '#[REDACTED]'
+      return url.href
+    } catch { return '[REDACTED URL]' }
+  })
+}
+
+const usageSuffix = /(?:^|[\r\n]+)[^\S\r\n]*(\d+(?:,\d{3})*(?:\.\d+)?[km]?)[^\S\r\n]+in[^\S\r\n]*\/[^\S\r\n]*(\d+(?:,\d{3})*(?:\.\d+)?[km]?)[^\S\r\n]+out$/i
+
+export function parseUsage(text) {
+  const match = String(text).trim().match(usageSuffix)
+  if (!match) return undefined
+  const tokens = (s) => Math.round(parseFloat(s.replace(/,/g, '')) * (/k$/i.test(s) ? 1000 : /m$/i.test(s) ? 1000000 : 1))
+  const prompt_tokens = tokens(match[1]), completion_tokens = tokens(match[2])
+  if (![prompt_tokens, completion_tokens, prompt_tokens + completion_tokens].every(Number.isSafeInteger)) return undefined
+  return { prompt_tokens, completion_tokens, total_tokens: prompt_tokens + completion_tokens }
+}
+
+// Muse appends token counts to assistant innerText; remove only a final, standalone line.
+function stripUsageSuffix(text) {
+  return text.trim().replace(usageSuffix, '').trimEnd()
+}
+
+// In-page capture snapshot (Tier 2): a MutationObserver keeps window.__museCap
+// fresh as the transcript changes; the tick reads that snapshot in ONE evaluate
+// instead of many locator round-trips. If the observer's root was replaced
+// (React remount/navigation) or never installed, the same evaluate recomputes
+// the snapshot directly from the DOM and reinstalls the observer.
+// NOTE: this function is serialized by Playwright and runs in the page — it
+// must stay self-contained (no references to Node-side helpers).
+function _museCapSync({ sel, before = 0, install = false }) {
+  try {
+    const rootOk = () => !!(window.__museCapRoot && window.__museCapRoot.isConnected)
+    if (install || !window.__museCapObs || !rootOk()) {
+      try { window.__museCapObs?.disconnect?.() } catch {}
+      const root = document.querySelector('[data-hatch-chat-column="true"]') || document.querySelector('[role="log"]') || document.body
+      if (root) {
+        window.__museCapRoot = root
+        const snap = () => {
+          try {
+            const a = [...document.querySelectorAll(sel.assistant)]
+            const errEl = document.querySelector(sel.errorNotice)
+            window.__museCap = {
+              texts: a.map((e) => e.innerText || e.textContent || ''),
+              count: a.length,
+              stop: !!document.querySelector(sel.stopButton),
+              error: errEl ? (errEl.innerText || errEl.textContent || 'assistant error') : null,
+              approval: !!document.querySelector(sel.approvalStack),
+            }
+          } catch {}
+        }
+        window.__museCapSnap = snap
+        let t = null
+        const obs = new MutationObserver(() => { clearTimeout(t); t = setTimeout(snap, 30) })
+        obs.observe(root, { childList: true, subtree: true, characterData: true })
+        window.__museCapObs = obs
+        snap()
+      }
+    }
+    const cap = window.__museCap
+    if (cap && rootOk() && Array.isArray(cap.texts)) {
+      return { stop: cap.stop ? 1 : 0, count: cap.count, texts: cap.texts.slice(before), error: cap.error || null, approval: !!cap.approval, observer: true }
+    }
+  } catch {}
+  const assistants = [...document.querySelectorAll(sel.assistant)]
+  const errEl = document.querySelector(sel.errorNotice)
+  return {
+    stop: document.querySelector(sel.stopButton) ? 1 : 0,
+    count: assistants.length,
+    texts: assistants.slice(before).map((e) => e.innerText || e.textContent || ''),
+    error: errEl ? (errEl.innerText || errEl.textContent || 'assistant error') : null,
+    approval: !!document.querySelector(sel.approvalStack),
+    observer: false,
+  }
+}
+
+// One-evaluate composer+stop read for the send-confirmation loop. Self-contained
+// for the same reason as _museCapSync above.
+function _museComposerTick(sel) {
+  const ed = document.querySelector(sel.editor)
+  let text = ''
+  if (ed) text = typeof ed.value === 'string' ? ed.value : (ed.innerText || ed.textContent || '')
+  return { text: text || '', stop: document.querySelector(sel.stopButton) ? 1 : 0 }
+}
+
+const stableJSON = (v) => JSON.stringify(v, (_key, value) => value && typeof value === 'object' && !Array.isArray(value)
+  ? Object.fromEntries(Object.keys(value).sort().map((k) => [k, value[k]])) : value)
+
+export class MuseDriver {
+  constructor({ appUrl = APP_URL } = {}) {
+    this.appUrl = new URL(appUrl)
+    if (this.appUrl.protocol !== 'https:' || this.appUrl.username || this.appUrl.password) throw new Error('MUSE_URL must be an HTTPS URL without credentials')
     this.ctx = null
     this.page = null
     this.browser = null
     this.lastError = null
     this._queue = Promise.resolve()
+    this._operations = new Map()
+    this._capPage = null
   }
 
   /** Serialize browser actions (one window = one action at a time). */
   _serial(fn) {
-    const run = this._queue.then(fn, fn)
+    const run = this._queue.then(fn, fn).catch((err) => {
+      if (err instanceof Error) err.message = redactError(err)
+      throw err
+    })
     this._queue = run.then(() => {}, () => {})
     return run
   }
@@ -139,7 +250,7 @@ class MuseDriver {
       this.browser = null
     })
     const pages = this.ctx.pages()
-    this.page = pages.find((p) => p.url().includes('muse.ai')) || pages[0] || (await this.ctx.newPage())
+    this.page = pages.find((p) => this._isAppOrigin(p.url())) || pages[0] || (await this.ctx.newPage())
     this.page.setDefaultTimeout(LAUNCH_TIMEOUT)
     await this.gotoApp()
     return this.page
@@ -147,10 +258,14 @@ class MuseDriver {
 
   async gotoApp() {
     const p = await this.requirePage()
-    if (!p.url().startsWith('https://muse.ai')) {
-      await p.goto(APP_URL, { waitUntil: 'domcontentloaded', timeout: LAUNCH_TIMEOUT })
+    if (!this._isAppOrigin(p.url())) {
+      await p.goto(this.appUrl.href, { waitUntil: 'domcontentloaded', timeout: LAUNCH_TIMEOUT })
     }
     return p
+  }
+
+  _isAppOrigin(url) {
+    try { return new URL(url).origin === this.appUrl.origin } catch { return false }
   }
 
   async requirePage() {
@@ -173,12 +288,12 @@ class MuseDriver {
           const j = await res.json().catch(() => null)
           return { status: res.status, ok: !!(j && j.ok), viewerId: (j && j.viewer_id) || null }
         } catch (e) {
-          return { status: 0, ok: false, error: String(e) }
+          return { status: 0, ok: false, error: 'Auth probe failed' }
         }
       })
       return r
     } catch (e) {
-      return { status: 0, ok: false, error: String(e) }
+      return { status: 0, ok: false, error: redactError(e) }
     }
   }
 
@@ -193,6 +308,10 @@ class MuseDriver {
   }
 
   async status() {
+    return this._serial(() => this._status())
+  }
+
+  async _status() {
     const running = this.isRunning()
     const url = running ? this.page.url() : null
     if (!running) {
@@ -213,6 +332,10 @@ class MuseDriver {
 
   /** Open the app and, if needed, wait for the user to complete Meta login. */
   async login(timeoutMs = 300000) {
+    return this._serial(() => this._login(timeoutMs))
+  }
+
+  async _login(timeoutMs) {
     await this.gotoApp()
     const deadline = Date.now() + timeoutMs
     while (Date.now() < deadline) {
@@ -236,7 +359,7 @@ class MuseDriver {
         return { ok: true, url: p.url() }
       }
     } catch { /* fall through */ }
-    await p.goto(APP_URL, { waitUntil: 'domcontentloaded', timeout: LAUNCH_TIMEOUT })
+    await p.goto(this.appUrl.href, { waitUntil: 'domcontentloaded', timeout: LAUNCH_TIMEOUT })
     await this.waitForComposer()
     return { ok: true, url: p.url() }
   }
@@ -247,7 +370,7 @@ class MuseDriver {
 
   /**
    * Normalize attachment entries into Playwright file payloads.
-   * Accepts: "C:\\path\\img.png" | { path } | { url } (http/https/data:) |
+    * Accepts: "C:\\path\\img.png" | { path } | { url } (HTTPS only) |
    *          { name, mimeType, buffer } (Buffer or base64 string).
    */
   async _toFilePayloads(files) {
@@ -255,32 +378,34 @@ class MuseDriver {
     for (const f of files || []) {
       if (!f) continue
       let e = f
-      if (typeof e === 'string') e = /^(https?:|data:)/i.test(e) ? { url: e } : { path: e }
+      if (typeof e === 'string') e = /^[a-z][a-z\d+.-]*:/i.test(e) && !/^[a-z]:[\\/]/i.test(e) ? { url: e } : { path: e }
 
       if (e.buffer) {
         const buf = Buffer.isBuffer(e.buffer) ? e.buffer : Buffer.from(e.buffer, 'base64')
         out.push({ name: e.name || 'file', mimeType: e.mimeType || 'application/octet-stream', buffer: buf })
         continue
       }
-      if (e.url && /^data:/i.test(e.url)) {
-        const m = e.url.match(/^data:([^;,]*)(;base64)?,(.*)$/s)
-        if (m) {
-          const buf = Buffer.from(m[3], m[2] ? 'base64' : 'utf8')
-          out.push({ name: e.name || `attachment`, mimeType: m[1] || e.mimeType || 'application/octet-stream', buffer: buf })
-          continue
+      if (e.url) {
+        let url
+        try { url = new URL(e.url) } catch { throw new Error('Attachment URL must be HTTPS; use path for local files') }
+        if (url.protocol !== 'https:' || url.username || url.password) throw new Error('Attachment URL must be HTTPS without credentials; use path for local files')
+        // Check every redirect too: an HTTPS URL must not downgrade to HTTP.
+        let res
+        for (let redirects = 0; ; redirects++) {
+          res = await fetch(url, { redirect: 'manual' })
+          if (![301, 302, 303, 307, 308].includes(res.status)) break
+          await res.body?.cancel()
+          if (redirects >= 5 || !res.headers.get('location')) throw new Error('Attachment redirect limit exceeded')
+          url = new URL(res.headers.get('location'), url)
+          if (url.protocol !== 'https:' || url.username || url.password) throw new Error('Attachment redirect must remain HTTPS without credentials')
         }
-      }
-      if (e.url && /^file:\/\//i.test(e.url)) { out.push(fileURLToPath(e.url)); continue }
-      if (e.url && /^https?:\/\//i.test(e.url)) {
-        const res = await fetch(e.url)
-        if (!res.ok) throw new Error(`failed to fetch attachment ${e.url}: ${res.status}`)
+        if (!res.ok) throw new Error(`Failed to fetch attachment: HTTP ${res.status}`)
         const buf = Buffer.from(await res.arrayBuffer())
         let name = e.name
         if (!name) { try { name = decodeURIComponent(new URL(e.url).pathname.split('/').pop()) || 'attachment' } catch { name = 'attachment' } }
         out.push({ name, mimeType: res.headers.get('content-type') || e.mimeType || 'application/octet-stream', buffer: buf })
         continue
       }
-      if (e.url) { out.push(e.url); continue } // bare local path passed via `url`
       if (e.path) out.push(e.path)
     }
     return out
@@ -332,11 +457,75 @@ class MuseDriver {
     }
   }
 
+  // One evaluate per tick while streaming: in-page snapshot (observer-backed
+  // when available) or a direct DOM read computed in the same evaluate.
+  // Pages without evaluate (unit-test fakes) fall back to the legacy locator
+  // reads so the old semantics are preserved exactly.
+  async _capSync(page, before, stats) {
+    if (typeof page.evaluate === 'function') {
+      try {
+        stats.evaluateCalls++
+        const s = await page.evaluate(_museCapSync, { sel: SELECTORS, before })
+        if (s && Array.isArray(s.texts)) {
+          if (s.observer) stats.observerTicks++
+          else stats.fallbackTicks++
+          return s
+        }
+      } catch { /* fall through to locator reads */ }
+    }
+    stats.fallbackTicks++
+    const stop = await page.locator(SELECTORS.stopButton).count()
+    const n = await page.locator(SELECTORS.assistant).count()
+    const texts = n > before ? [await page.locator(SELECTORS.assistant).last().innerText().catch(() => '')] : []
+    let error = null
+    if (await page.locator(SELECTORS.errorNotice).count()) {
+      error = await page.locator(SELECTORS.errorNotice).first().innerText().catch(() => 'assistant error')
+    }
+    const approval = (await page.locator(SELECTORS.approvalStack).count()) > 0
+    return { stop, count: n, texts, error, approval, observer: false }
+  }
+
+  async _composerTick(page, stats) {
+    if (typeof page.evaluate === 'function') {
+      try {
+        stats.evaluateCalls++
+        const s = await page.evaluate(_museComposerTick, SELECTORS)
+        if (s && typeof s.text === 'string') return s
+      } catch { /* fall through */ }
+    }
+    return { text: await this.composerText(), stop: await page.locator(SELECTORS.stopButton).count() }
+  }
+
+  // Wrap _runBody so the in-page observer is always torn down, even on error.
+  async _run(prompt, opts = {}) {
+    try {
+      return await this._runBody(prompt, opts)
+    } finally {
+      const p = this._capPage
+      this._capPage = null
+      if (p && typeof p.evaluate === 'function') {
+        try {
+          await p.evaluate(() => {
+            try { window.__museCapObs?.disconnect?.() } catch {}
+            delete window.__museCapObs
+            delete window.__museCap
+            delete window.__museCapRoot
+            delete window.__museCapSnap
+          })
+        } catch { /* page already gone */ }
+      }
+    }
+  }
+
   /**
    * Send a prompt and wait for the assistant reply to finish streaming.
    * @returns {Promise<{reply:string, messages:string[], threadUrl:string, elapsedMs:number, error?:string, timedOut?:boolean, needsApproval?:boolean}>}
    */
-  async _run(prompt, { timeoutMs = 240000, newThread = false, onDelta, files, chat } = {}) {
+  async _runBody(prompt, { timeoutMs = 240000, newThread = false, onDelta, onReady, onDispatched, files, chat } = {}) {
+    const T0 = performance.now()
+    const timings = {}
+    const mark = (name) => { timings[name] = Math.round(performance.now() - T0) }
+    const pollStats = { ticks: 0, evaluateCalls: 0, observerTicks: 0, fallbackTicks: 0 }
     const hasFiles = Array.isArray(files) && files.length > 0
     if ((!prompt || !prompt.trim()) && !hasFiles) throw new Error('prompt is empty')
     const p = await this.requirePage()
@@ -344,6 +533,15 @@ class MuseDriver {
     else if (chat !== undefined && chat !== null && chat !== '') await this._openChat(chat)
     else await this.gotoApp()
     await this.waitForComposer()
+    if (!this._isAppOrigin(p.url())) throw new Error('Refusing to send outside the configured MUSE_URL origin')
+    mark('composer_ready')
+    // Install the in-page observer before dispatch so streaming ticks are
+    // one cheap evaluate of its snapshot. Best-effort: ticks fall back to a
+    // direct in-page read when it is missing/stale.
+    if (typeof p.evaluate === 'function') {
+      this._capPage = p
+      try { pollStats.evaluateCalls++; await p.evaluate(_museCapSync, { sel: SELECTORS, before: 0, install: true }) } catch { /* fallback ticks still work */ }
+    }
 
     // Clear any transient error notice.
     this.lastError = null
@@ -371,22 +569,29 @@ class MuseDriver {
       await p.keyboard.type(prompt, { delay: 1 })
     }
     await sleep(150)
+    mark('prompt_ready')
 
+    // This callback runs INSIDE the same queue entry as target resolution and
+    // collection. The shim can open SSE now without releasing the browser lock.
+    if (!this._isAppOrigin(p.url())) throw new Error('Refusing to send outside the configured MUSE_URL origin')
+    await onReady?.()
     const t0 = Date.now()
+    mark('dispatched')
+    onDispatched?.() // Record uncertainty BEFORE Enter, including a failed keypress.
     await p.keyboard.press('Enter')
 
-    // Confirm the message actually left the composer; else click the send action.
+    // Confirm the message actually left the composer (never resend on doubt).
     let sent = false
     for (let i = 0; i < 10; i++) {
       await sleep(300)
-      const txt = (await this.composerText()).trim()
-      const stop = await p.locator(SELECTORS.stopButton).count()
-      if (txt.length === 0 || stop > 0) { sent = true; break }
+      const tick = await this._composerTick(p, pollStats)
+      if (!tick.text.trim() || tick.stop > 0) { sent = true; break }
     }
+    mark('send_confirmed')
     if (!sent) {
-      const slot = p.locator(`${SELECTORS.actionSlot} button`).last()
-      if (await slot.count()) { await slot.click({ timeout: 5000 }).catch(() => {}) }
-      await p.keyboard.press('Control+Enter').catch(() => {})
+      // A delayed UI update is not evidence that Enter failed. Clicking Send
+      // again can duplicate a dispatched operation even with an idempotency key.
+      throw new Error('Send was attempted but could not be confirmed; inspect the thread before starting another operation')
     }
 
     // Wait for the reply to complete.
@@ -396,13 +601,19 @@ class MuseDriver {
     let committed = ''
     let stableSince = Date.now()
     let timedOut = false
+    let usage
 
     while (Date.now() < deadline) {
-      const stop = await p.locator(SELECTORS.stopButton).count()
+      pollStats.ticks++
+      const snap = await this._capSync(p, before, pollStats)
+      const stop = snap.stop
       if (stop > 0) started = true
-      const n = await p.locator(SELECTORS.assistant).count()
+      const n = snap.count
       if (n > before) {
-        const txt = await p.locator(SELECTORS.assistant).last().innerText().catch(() => '')
+        if (timings.first_assistant_seen === undefined) mark('first_assistant_seen')
+        const raw = snap.texts.at(-1) ?? ''
+        usage = parseUsage(raw) || usage
+        const txt = stripUsageSuffix(raw)
         if (txt !== lastText) {
           lastText = txt
           stableSince = Date.now()
@@ -411,23 +622,33 @@ class MuseDriver {
         // Commit only stable + monotonic growth (never a re-written draft).
         if (onDelta && txt && txt !== committed && txt.startsWith(committed) && idle >= STREAM_QUIET_MS) {
           committed = txt
+          if (timings.first_delta === undefined) mark('first_delta')
           try { onDelta(committed) } catch { /* ignore */ }
         }
-        if (stop === 0 && ((started && idle > 1200) || (!started && idle > 2500))) break
+        if (stop === 0 && ((started && idle > 1200) || (!started && idle > 2500))) { mark('settled'); break }
       }
-      if (await p.locator(SELECTORS.errorNotice).count()) {
-        this.lastError = await p.locator(SELECTORS.errorNotice).first().innerText().catch(() => 'assistant error')
+      if (snap.error) {
+        this.lastError = redactError(snap.error)
+        mark('settled')
+        break
       }
+      if (snap.approval) { mark('settled'); break }
       await sleep(300)
     }
+    if (timings.settled === undefined) mark('settled')
     if (Date.now() >= deadline) timedOut = true
 
-    const items = await p.locator(SELECTORS.assistant).evaluateAll(
-      (els, start) => els.slice(start).map((e) => (e.innerText || '').trim()).filter(Boolean),
+    const rawItems = await p.locator(SELECTORS.assistant).evaluateAll(
+      (els, start) => els.slice(start).map((e) => e.innerText || ''),
       before,
     )
-    const reply = (items.length ? items[items.length - 1] : lastText).trim()
+    usage = parseUsage(rawItems.at(-1) || '') || usage
+    const items = rawItems.map(stripUsageSuffix).filter(Boolean)
+    const reply = stripUsageSuffix(items.length ? items[items.length - 1] : lastText)
     const needsApproval = (await p.locator(SELECTORS.approvalStack).count()) > 0
+    if (await p.locator(SELECTORS.errorNotice).count()) {
+      this.lastError = redactError(await p.locator(SELECTORS.errorNotice).first().innerText().catch(() => 'assistant error'))
+    }
 
     // Flush any remainder that arrived after the last stable commit.
     if (onDelta && reply && reply !== committed && reply.startsWith(committed)) {
@@ -439,6 +660,10 @@ class MuseDriver {
       messages: items,
       threadUrl: p.url(),
       elapsedMs: Date.now() - t0,
+      dispatched: true,
+      timings,
+      pollStats,
+      ...(usage ? { usage } : {}),
       ...(this.lastError ? { error: this.lastError } : {}),
       ...(timedOut ? { timedOut: true } : {}),
       ...(needsApproval ? { needsApproval: true } : {}),
@@ -447,7 +672,7 @@ class MuseDriver {
 
   /** Send a prompt and wait for the full assistant reply. */
   async chat(prompt, opts = {}) {
-    return this._serial(() => this._run(prompt, opts))
+    return this._chatOperation(prompt, opts)
   }
 
   /**
@@ -455,7 +680,74 @@ class MuseDriver {
    * @param {(fullText:string)=>void} opts.onDelta called with the cumulative reply text
    */
   async chatStream(prompt, opts = {}) {
-    return this._serial(() => this._run(prompt, opts))
+    return this._chatOperation(prompt, opts)
+  }
+
+  async _executeChat(prompt, opts) {
+    let dispatched = false
+    try {
+      return await this._serial(() => this._run(prompt, { ...opts, onDispatched: () => {
+        dispatched = true
+        opts.onDispatched?.()
+      } }))
+    } catch (err) {
+      err.dispatched = dispatched
+      throw err
+    }
+  }
+
+  async _fingerprint(prompt, opts) {
+    const files = []
+    for (const f of opts.files || []) {
+      const entry = typeof f === 'string' ? (/^[a-z][a-z\d+.-]*:/i.test(f) && !/^[a-z]:[\\/]/i.test(f) ? { url: f } : { path: f }) : f
+      if (!entry) continue
+      const hash = createHash('sha256')
+      if (entry.path) {
+        for await (const bytes of fs.createReadStream(entry.path)) hash.update(bytes)
+        files.push({ path: path.resolve(entry.path), digest: hash.digest('hex') })
+      } else if (entry.buffer) {
+        hash.update(Buffer.isBuffer(entry.buffer) ? entry.buffer : Buffer.from(entry.buffer, 'base64'))
+        files.push({ name: entry.name, mimeType: entry.mimeType, digest: hash.digest('hex') })
+      } else files.push(entry) // URL identity, not mutable remote content; see README.
+    }
+    return createHash('sha256').update(stableJSON({ prompt, newThread: !!opts.newThread,
+      chat: opts.newThread ? null : opts.chat ?? null, model: opts.model ?? null, files })).digest('hex')
+  }
+
+  async _chatOperation(prompt, opts) {
+    const key = opts.operationId
+    if (key === undefined) return this._executeChat(prompt, opts)
+    if (typeof key !== 'string' || !key.trim() || key.length > 256) {
+      throw Object.assign(new Error('operation_id / Idempotency-Key must be a non-empty string of at most 256 characters'), { statusCode: 400, code: 'invalid_idempotency_key' })
+    }
+    const fingerprint = await this._fingerprint(prompt, opts)
+    for (const [id, op] of this._operations) if (op.expiresAt <= Date.now()) this._operations.delete(id)
+    let op = this._operations.get(key)
+    if (op && op.fingerprint !== fingerprint) {
+      throw Object.assign(new Error('Idempotency key was already used with a different request'), { statusCode: 409, code: 'idempotency_conflict' })
+    }
+    if (!op) {
+      if (this._operations.size >= 1000) throw Object.assign(new Error('Operation ledger is full; retry later with the same key'), { statusCode: 503, code: 'ledger_full' })
+      op = { fingerprint, state: 'queued', ready: false, text: '', listeners: new Set(), expiresAt: Infinity }
+      this._operations.set(key, op)
+      const notify = (name, value) => {
+        for (const listener of op.listeners) {
+          try { listener[name]?.(value) } catch { /* A disconnected client must not cancel a shared operation. */ }
+        }
+      }
+      op.promise = this._executeChat(prompt, { ...opts,
+        onReady: () => { op.ready = true; op.state = 'ready'; notify('onReady') },
+        onDispatched: () => { op.state = 'dispatched' },
+        onDelta: (text) => { op.text = text; notify('onDelta', text) },
+      }).then((result) => { op.state = 'completed'; return result }, (err) => { op.state = 'failed'; throw err })
+        .finally(() => { op.expiresAt = Date.now() + OPERATION_TTL_MS })
+    }
+    op.listeners.add(opts)
+    try {
+      if (op.ready) opts.onReady?.()
+      if (op.text) opts.onDelta?.(op.text)
+      return await op.promise
+    } finally { op.listeners.delete(opts) }
   }
 
   async readLast() {
@@ -467,8 +759,10 @@ class MuseDriver {
     await this.gotoApp()
     const n = await p.locator(SELECTORS.assistant).count()
     if (!n) return { reply: '', messages: [], threadUrl: p.url() }
-    const reply = await p.locator(SELECTORS.assistant).last().innerText().catch(() => '')
-    return { reply: reply.trim(), messages: [reply.trim()], threadUrl: p.url() }
+    const raw = await p.locator(SELECTORS.assistant).last().innerText().catch(() => '')
+    const reply = stripUsageSuffix(raw)
+    const usage = parseUsage(raw)
+    return { reply, messages: [reply], threadUrl: p.url(), ...(usage ? { usage } : {}) }
   }
 
   /** List the chats shown in the Muse sidebar (Main chat, Channels, Side chats). */
@@ -481,7 +775,8 @@ class MuseDriver {
     await this.gotoApp()
     await sleep(400)
     let chats = await p.locator(SELECTORS.threadRow).evaluateAll((els) =>
-      els.map((el) => ({
+      els.map((el, index) => ({
+        index,
         title: (el.innerText || '').replace(/\s+/g, ' ').replace(/\s*More thread actions\s*$/i, '').trim(),
         active: el.getAttribute('aria-current') === 'page' || el.getAttribute('aria-selected') === 'true',
       })).filter((c) => c.title),
@@ -509,20 +804,26 @@ class MuseDriver {
     if (target === null || target === undefined || target === '') {
       await this.gotoApp()
     } else if (typeof target === 'number') {
+      if (!Number.isInteger(target) || target < 0) throw new Error('chat index must be a non-negative integer')
       await this.gotoApp()
       const row = p.locator(SELECTORS.threadRow).nth(target)
       if (!(await row.count())) throw new Error(`chat index ${target} out of range`)
       await row.click()
     } else {
       const s = String(target).trim()
-      if (/^https?:\/\//i.test(s)) {
-        await p.goto(s, { waitUntil: 'domcontentloaded', timeout: LAUNCH_TIMEOUT })
+      if (/^[a-z][a-z\d+.-]*:/i.test(s) || s.startsWith('//')) {
+        let url
+        try { url = new URL(s) } catch { throw new Error('Target must be an HTTPS thread URL on the configured MUSE_URL origin') }
+        if (url.protocol !== 'https:' || url.origin !== this.appUrl.origin || url.username || url.password || !/^\/thread\/[^/]+\/?$/.test(url.pathname)) {
+          throw new Error('Target must be an HTTPS thread URL on the configured MUSE_URL origin')
+        }
+        await p.goto(url.href, { waitUntil: 'domcontentloaded', timeout: LAUNCH_TIMEOUT })
       } else if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)) {
-        await p.goto(`https://muse.ai/thread/${s}`, { waitUntil: 'domcontentloaded', timeout: LAUNCH_TIMEOUT })
+        await p.goto(new URL(`/thread/${s}`, this.appUrl).href, { waitUntil: 'domcontentloaded', timeout: LAUNCH_TIMEOUT })
       } else {
         await this.gotoApp()
         const row = p.locator(SELECTORS.threadRow, { hasText: s }).first()
-        if (!(await row.count())) throw new Error(`no chat matching "${s}"`)
+        if (!(await row.count())) throw new Error('no chat matching the requested target')
         await row.click()
       }
     }
@@ -532,8 +833,11 @@ class MuseDriver {
   }
 
   /** Read messages of the currently open chat. */
-  async readChat(max = 100) {
-    return this._serial(() => this._readChat(max))
+  async readChat(max = 100, { chat } = {}) {
+    return this._serial(async () => {
+      if (chat !== undefined && chat !== null && chat !== '') await this._openChat(chat)
+      return this._readChat(max)
+    })
   }
 
   async _readChat(max = 100) {
@@ -622,12 +926,13 @@ class MuseDriver {
           : mime.includes('png') ? '.png' : (mime.includes('jpeg') || mime.includes('jpg')) ? '.jpg' : mime.includes('gif') ? '.gif' : ''
         let name = 'media'
         try { name = decodeURIComponent(new URL(u).pathname.split('/').pop() || 'media') } catch { /* blob: -> uuid */ }
+        name = path.posix.basename(name.replace(/\\/g, '/')).replace(/[<>:"|?*\x00-\x1f]/g, '_') || 'media'
         if (!path.extname(name)) name += ext || '.bin'
         const dest = path.join(outDir, `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}-${name}`)
         fs.writeFileSync(dest, buf)
         saved.push({ url: u.startsWith('blob:') ? 'blob' : u, file: dest, bytes: buf.length, mime })
       } catch (e) {
-        saved.push({ url: u.startsWith('blob:') ? 'blob' : u, error: String((e && e.message) || e) })
+        saved.push({ url: u.startsWith('blob:') ? 'blob' : u, error: redactError(e) })
       }
     }
     return { dir: outDir, saved }
@@ -663,6 +968,10 @@ class MuseDriver {
   }
 
   async close() {
+    return this._serial(() => this._close())
+  }
+
+  async _close() {
     if (this.browser) {
       // CDP-attached: disconnect only, never kill the user's browser.
       await this.browser.close().catch(() => {})

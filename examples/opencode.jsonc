@@ -1,29 +1,67 @@
 {
-  // Example: use Muse as an MCP server AND as an OpenAI-compatible model in opencode.
-  // Merge these blocks into your ~/.config/opencode/opencode.jsonc and use ABSOLUTE paths.
+  // OpenCode V2: safe MCP-only default. Merge into your own config; use ABSOLUTE paths.
+  // Official references: https://opencode.ai/docs/mcp-servers and /docs/providers.
   "$schema": "https://opencode.ai/config.json",
 
   "mcp": {
-    "muse": {
-      "type": "local",
-      "command": ["node", "/absolute/path/to/Muse-Chat-MCP/muse-server.mjs"],
-      "enabled": true,
-      "timeout": 300000
+    "servers": {
+      "muse": {
+        "type": "local",
+        "command": ["node", "/absolute/path/to/Muse-Chat-MCP/muse-server.mjs"],
+        // The installed MCP SDK uses the classic initialize handshake.
+        "protocol": "legacy",
+        "environment": {
+          "MUSE_SHIM_PORT": "0"
+        },
+        // Catalog is startup tool listing; execution includes browser/login wait.
+        "timeout": { "catalog": 30000, "execution": 600000 }
+      }
     }
   },
 
-  "provider": {
-    "muse-local": {
-      "npm": "@ai-sdk/openai-compatible",
-      "name": "Muse (local shim)",
-      "options": {
-        "baseURL": "http://127.0.0.1:8787/v1",
-        "apiKey": "muse-local"
-      },
-      "models": {
-        "muse-spark-1.3": { "name": "Muse Spark 1.3" },
-        "muse": { "name": "Muse" }
-      }
-    }
-  }
+  // OpenCode normalizes tool names to <server>_<tool>, e.g. muse_muse_chat.
+  // Ask even for reads: transcripts, media and DOM can contain private account data.
+  "permissions": [
+    { "action": "muse_*", "resource": "*", "effect": "ask" }
+  ]
+
+  // OPTIONAL: MCP + provider in the SAME process/browser. Do not run a second
+  // standalone shim using the same profile. Set MUSE_SHIM_TOKEN on the OpenCode
+  // background service environment first (32+ random printable characters).
+  // 1. Replace the environment above with:
+  // "environment": {
+  //   "MUSE_SHIM_PORT": "8787",
+  //   "MUSE_SHIM_TOKEN": "{env:MUSE_SHIM_TOKEN}"
+  // }
+  // 2. Add this top-level block (and the preceding comma):
+  // "providers": {
+  //   "muse-local": {
+  //     "name": "Muse (local browser bridge)",
+  //     "package": "@opencode/ai/providers/openai-compatible",
+  //     "settings": {
+  //       "baseURL": "http://127.0.0.1:8787/v1",
+  //       "apiKey": "{env:MUSE_SHIM_TOKEN}",
+  //       "headerTimeout": 600000,
+  //       "chunkTimeout": 600000,
+  //       "timeout": 900000
+  //     },
+  //     "models": {
+  //       "muse": {
+  //         "name": "Muse (UI model alias)",
+  //         "capabilities": {
+  //           "tools": false,
+  //           "input": ["text"],
+  //           "output": ["text"]
+  //         },
+  //         // Conservative CLIENT budgets, not verified upstream model limits.
+  //         "limit": { "context": 16384, "input": 12288, "output": 4096 }
+  //       }
+  //     }
+  //   }
+  // }
+  // Optional selection: "model": "muse-local/muse"
+  // This is a stateful, latest-turn bridge, NOT a stateless transcript API.
+  // Model aliases do not change the model selected in Muse's UI. No native tools.
+  // OpenCode/provider retries are not automatically idempotent: only a stable,
+  // per-operation Idempotency-Key can join/replay. Never set a constant key here.
 }

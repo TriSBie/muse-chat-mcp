@@ -16,7 +16,7 @@
  *   muse_close     - close the browser
  *
  * Config (env):
- *   MUSE_PROFILE_DIR   dedicated Chrome profile (default: ./.muse-profile)
+ *   MUSE_PROFILE_DIR   dedicated Chrome profile (default: OS user data, legacy fallback)
  *   MUSE_URL           app URL (default https://muse.ai/)
  *   MUSE_HEADLESS=1    run headless (login must be done beforehand)
  *   MUSE_CHANNEL       chrome | msedge   (default chrome)
@@ -25,7 +25,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
-import { driver } from './muse-driver.mjs'
+import { driver, redactError } from './muse-driver.mjs'
 import { startShim } from './muse-openai-shim.mjs'
 
 const log = (...a) => console.error('[muse-mcp]', ...a)
@@ -34,8 +34,8 @@ const wrap = (fn) => async (args) => {
   try {
     return asText(await fn(args || {}))
   } catch (err) {
-    log('tool error:', err && err.message)
-    return { isError: true, content: [{ type: 'text', text: `Muse error: ${err && err.message ? err.message : String(err)}` }] }
+    log('tool error:', redactError(err))
+    return { isError: true, content: [{ type: 'text', text: `Muse error: ${redactError(err)}` }] }
   }
 }
 
@@ -85,10 +85,11 @@ export function buildServer() {
         new_thread: z.boolean().optional().describe('Start a new thread before sending (default false = continue current thread).'),
         files: z.array(z.string()).optional().describe('Absolute paths or URLs of images/videos/files to attach to the message.'),
         chat: z.union([z.string(), z.number()]).optional().describe('Target chat by title, index, thread URL, or thread id (default: main chat).'),
+        operation_id: z.string().min(1).max(256).optional().describe('Retry identifier: same id + request joins/replays for 5 minutes; changed request conflicts. No deduplication without it.'),
       },
     },
-    wrap(async ({ prompt, timeout_sec, new_thread, files, chat }) =>
-      driver.chat(prompt || '', { timeoutMs: (timeout_sec || 240) * 1000, newThread: !!new_thread, files, chat }),
+    wrap(async ({ prompt, timeout_sec, new_thread, files, chat, operation_id }) =>
+      driver.chat(prompt || '', { timeoutMs: (timeout_sec || 240) * 1000, newThread: !!new_thread, files, chat, operationId: operation_id }),
     ),
   )
 
@@ -136,10 +137,7 @@ export function buildServer() {
         max: z.number().int().positive().max(500).optional().describe('Max messages to return from the end (default 100).'),
       },
     },
-    wrap(async ({ chat, max }) => {
-      if (chat !== undefined && chat !== null && chat !== '') await driver.openChat(chat)
-      return driver.readChat(max || 100)
-    }),
+    wrap(async ({ chat, max }) => driver.readChat(max || 100, { chat })),
   )
 
   server.registerTool(
@@ -202,7 +200,14 @@ async function main() {
   // Optional OpenAI-compatible HTTP shim, sharing this same driver/browser.
   // Default port 8787; disable with MUSE_SHIM_PORT=0.
   const shimPort = process.env.MUSE_SHIM_PORT === undefined ? 8787 : Number(process.env.MUSE_SHIM_PORT)
-  const startShimIfEnabled = () => { if (shimPort > 0) startShim({ port: shimPort }) }
+  const startShimIfEnabled = () => {
+    if (shimPort > 0) {
+      try { return startShim({ port: shimPort }) } catch (err) {
+        if (args.includes('--serve-only')) throw err
+        log(`WARNING: HTTP shim disabled: ${redactError(err)} MCP remains available on stdio.`)
+      }
+    } else if (args.includes('--serve-only')) throw new Error('--serve-only requires MUSE_SHIM_PORT between 1 and 65535')
+  }
 
   if (args.includes('--serve-only')) {
     startShimIfEnabled()
@@ -225,6 +230,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  log('fatal:', err)
+  log('fatal:', redactError(err))
   process.exit(1)
 })

@@ -69,6 +69,7 @@ function printHelp() {
 
 const BASE = (opt.base || process.env.MUSE_SHIM_URL || 'http://127.0.0.1:8787/v1').replace(/\/$/, '')
 const ORIGIN = BASE.replace(/\/v1$/, '')
+const authHeaders = () => process.env.MUSE_SHIM_TOKEN ? { authorization: `Bearer ${process.env.MUSE_SHIM_TOKEN}` } : {}
 
 async function readStdin() {
   if (process.stdin.isTTY) return ''
@@ -79,15 +80,21 @@ async function readStdin() {
 
 async function healthy() {
   try {
-    const r = await fetch(ORIGIN + '/health', { signal: AbortSignal.timeout(1500) })
-    return r.ok
-  } catch {
-    return false
+    const r = await fetch(ORIGIN + '/health', { headers: authHeaders(), signal: AbortSignal.timeout(1500), redirect: 'error' })
+    if (!r.ok) throw new Error(`Shim health returned HTTP ${r.status}; check MUSE_SHIM_TOKEN and the listener at ${ORIGIN}`)
+    const health = await r.json()
+    if (health.service !== 'muse-chat-mcp') throw new Error('Refusing an unrelated HTTP listener: /health service must be muse-chat-mcp')
+    return true
+  } catch (err) {
+    if (err.cause?.code === 'ECONNREFUSED') return false
+    if (err.name === 'TimeoutError') throw new Error('Health probe timed out; the shim may be busy. Refusing to start a second server; retry after the current browser operation.')
+    throw err
   }
 }
 
 let child = null
 async function ensureShim() {
+  if (!process.env.MUSE_SHIM_TOKEN && process.env.MUSE_SHIM_ALLOW_INSECURE !== '1') throw new Error('Set MUSE_SHIM_TOKEN (32+ printable non-space characters) before using the CLI; see README. No request was sent.')
   if (await healthy()) return
   if (process.env.MUSE_CLI_AUTOSTART === '0') {
     throw new Error(`No shim at ${BASE}. Start it: node muse-server.mjs --serve-only`)
@@ -96,6 +103,7 @@ async function ensureShim() {
   child = spawn(process.execPath, [SERVER, '--serve-only'], { cwd: __dirname, stdio: 'ignore' })
   const deadline = Date.now() + 30000
   while (Date.now() < deadline) {
+    if (child.exitCode !== null) throw new Error(`Shim exited with code ${child.exitCode}; check MUSE_SHIM_TOKEN, MUSE_SHIM_HOST and MUSE_SHIM_PORT`)
     if (await healthy()) return
     await new Promise((r) => setTimeout(r, 400))
   }
@@ -110,12 +118,12 @@ async function main() {
     await ensureShim()
     if (opt.listChats) {
       const u = BASE + '/muse/chats' + (opt.query ? '?query=' + encodeURIComponent(opt.query) : '')
-      const d = await (await fetch(u)).json()
-      for (let i = 0; i < (d.chats || []).length; i++) process.stdout.write(`${i}\t${d.chats[i].active ? '*' : ' '}\t${d.chats[i].title}\n`)
+      const d = await (await fetch(u, { headers: authHeaders(), redirect: 'error' })).json()
+      for (const chat of d.chats || []) process.stdout.write(`${chat.index}\t${chat.active ? '*' : ' '}\t${chat.title}\n`)
     }
     if (opt.read !== undefined) {
       const u = BASE + '/muse/chat' + (opt.read ? '?target=' + encodeURIComponent(opt.read) : '')
-      const d = await (await fetch(u)).json()
+      const d = await (await fetch(u, { headers: authHeaders(), redirect: 'error' })).json()
       if (opt.json) process.stdout.write(JSON.stringify(d, null, 2) + '\n')
       else for (const m of d.messages || []) process.stdout.write(`[${m.role}] ${m.text}\n`)
     }
@@ -124,7 +132,7 @@ async function main() {
       if (opt.media) qs.push('target=' + encodeURIComponent(opt.media))
       if (opt.download) qs.push('download=1')
       if (opt.dir) qs.push('dir=' + encodeURIComponent(opt.dir))
-      const d = await (await fetch(BASE + '/muse/media' + (qs.length ? '?' + qs.join('&') : ''))).json()
+      const d = await (await fetch(BASE + '/muse/media' + (qs.length ? '?' + qs.join('&') : ''), { headers: authHeaders(), redirect: 'error' })).json()
       if (opt.json) process.stdout.write(JSON.stringify(d, null, 2) + '\n')
       else {
         for (const u of d.urls || []) process.stdout.write(u + '\n')
@@ -144,17 +152,18 @@ async function main() {
   if (opt.system) messages.push({ role: 'system', content: opt.system })
   messages.push({ role: 'user', content: prompt })
 
-  const headers = { 'content-type': 'application/json' }
+  const headers = { 'content-type': 'application/json', ...authHeaders() }
   if (opt.newThread) headers['x-muse-thread'] = 'new'
   headers['x-muse-timeout-ms'] = String(opt.timeout)
 
   const res = await fetch(BASE + '/chat/completions', {
     method: 'POST',
     headers,
+    redirect: 'error',
     body: JSON.stringify({ model: opt.model, messages, stream: opt.stream, files: opt.files.length ? opt.files : undefined, chat: opt.chat !== undefined ? opt.chat : undefined }),
   })
 
-  if (!opt.stream) {
+  if (!opt.stream || !res.ok) {
     const j = await res.json()
     if (j.error) { process.stderr.write('muse error: ' + JSON.stringify(j.error) + '\n'); process.exit(1) }
     const msg = j.choices?.[0]?.message
@@ -164,7 +173,7 @@ async function main() {
   }
 
   const reader = res.body.getReader(); const dec = new TextDecoder(); let buf = ''
-  let text = ''
+  let text = '', streamError = null
   while (true) {
     const { done, value } = await reader.read(); if (done) break
     buf += dec.decode(value, { stream: true })
@@ -174,10 +183,12 @@ async function main() {
       const d = l.slice(5).trim(); if (d === '[DONE]') continue
       try {
         const j = JSON.parse(d); const c = j.choices?.[0]
+        if (j.error) streamError = j.error
         if (c?.delta?.content) { text += c.delta.content; if (!opt.json) process.stdout.write(c.delta.content) }
       } catch {}
     }
   }
+  if (streamError) throw new Error(`Stream failed: ${streamError.message || JSON.stringify(streamError)}`)
   if (opt.json) process.stdout.write(JSON.stringify({ model: opt.model, content: text }) + '\n')
   else process.stdout.write('\n')
 }

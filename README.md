@@ -1,5 +1,9 @@
 # Muse-Chat-MCP
 
+[![CI](https://github.com/TriSBie/muse-chat-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/TriSBie/muse-chat-mcp/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Node ≥18](https://img.shields.io/badge/Node-%E2%89%A518-green.svg)](package.json)
+
 **Use Meta Muse — the [muse.ai](https://muse.ai) "Hatch" agent — from any MCP client or any OpenAI-compatible client, with your own account and quota.**
 
 Muse has no public API: its chat is an **encrypted WebSocket** (`wss://hatch.metaaivm.com/v1/noise`, an X25519 + HKDF + AES‑GCM + Ed25519 *Noise* transport). So instead of re‑implementing the protocol, this project **drives your real, logged‑in Chrome** with Playwright: the app performs all the crypto itself, and we type into the composer and read the rendered reply.
@@ -8,13 +12,18 @@ That gives you two front doors:
 
 | Front door | What it is | Use it from |
 | --- | --- | --- |
-| **MCP server** (stdio) | 7 tools: `muse_status`, `muse_login`, `muse_new_chat`, `muse_chat`, `muse_read_last`, `muse_dump_dom`, `muse_close` | Claude Desktop, opencode, Cursor, any MCP host |
-| **OpenAI-compatible shim** (HTTP) | `GET /v1/models`, `POST /v1/chat/completions` (stream + non-stream, tool calling) | any OpenAI SDK / `@ai-sdk/openai-compatible` provider |
+| **MCP server** (stdio) | 12 browser/session tools, listed below | OpenCode V2, Claude Desktop, Cursor, any MCP host |
+| **OpenAI-compatible shim** (HTTP) | Authenticated `/v1/models`, `/v1/chat/completions` (JSON + SSE) and session reads | compatible clients / OpenCode V2 provider |
 
 Plus a tiny **CLI** (`muse-cli.mjs`) for one-shot generation from scripts.
 
 > [!IMPORTANT]
 > This drives **your** browser and **your** Muse account. It ships with **no** credentials, no Chrome profile, and no captured traffic — you sign in to your own Meta account on first run. See [Disclaimer](#disclaimer).
+
+This is a local hardening/OpenCode V2 fork of the MIT upstream, not an official
+Meta/Muse integration. See [NOTICE](NOTICE.md), [SECURITY](SECURITY.md),
+[use policy](docs/POLICY.md) and [architecture](ARCHITECTURE.md) before enabling
+account access. MCP-only is the safe default example; HTTP requires a token.
 
 ---
 
@@ -22,7 +31,7 @@ Plus a tiny **CLI** (`muse-cli.mjs`) for one-shot generation from scripts.
 
 - **MCP tools** over stdio — drop-in for Claude Desktop / opencode / any MCP host.
 - **OpenAI-compatible HTTP shim** with **real streaming** (SSE), correct `finish_reason`, and `/v1` error objects.
-- **Prompt-injected tool calling** — expose OpenAI `tools` to Muse and get `tool_calls` back.
+- **Optional prompt-injected tool decisions** — off by default; explicit `MUSE_ALLOW_PROMPT_TOOLS=1` enables experimental `tool_calls`, not native execution.
 - **Attachments** — send images/video with a prompt (MCP `files`, OpenAI `image_url` parts, CLI `-f`).
 - **Sessions & media** — list/open/read/send in any Muse chat, and pull out the images/videos Muse generates (links + download).
 - **Muse Manual** — a living guide to Muse's video/image/content capabilities at [`manual/MUSE_MANUAL.md`](manual/MUSE_MANUAL.md), regenerated with `node manual/interview.mjs`.
@@ -30,6 +39,7 @@ Plus a tiny **CLI** (`muse-cli.mjs`) for one-shot generation from scripts.
 - **Never kills your browser**: when attached over CDP it only *disconnects* on close.
 - **Resilient**: if the profile is locked by a running Chrome, it auto-attaches over CDP instead of failing.
 - **Correct streaming**: only stable, monotonic text is emitted, so a rewrite mid-answer never duplicates.
+- **Atomic thread routing** and explicit-key retry protection share one browser queue across MCP and HTTP.
 - No browser download — it uses your **installed** Chrome via [`playwright-core`](https://www.npmjs.com/package/playwright-core).
 
 ---
@@ -46,12 +56,14 @@ Plus a tiny **CLI** (`muse-cli.mjs`) for one-shot generation from scripts.
 ## Install
 
 ```bash
-git clone https://github.com/duclm1x1/Muse-Chat-MCP.git
-cd Muse-Chat-MCP
+git clone https://github.com/TriSBie/muse-chat-mcp.git
+cd muse-chat-mcp
 npm install
 ```
 
-`npm install` only pulls `playwright-core` (a library) — it does **not** download a browser.
+`npm install` installs `playwright-core`, the MCP SDK, Zod and their transitive
+dependencies. It does **not** download a browser; an installed Chrome/Edge is
+required. Contributors/CI should use `npm ci` with the lockfile.
 
 ## First run (log in once)
 
@@ -59,30 +71,48 @@ npm install
 npm run selftest          # launches Chrome, prints login/browser state, then closes
 ```
 
-A Chrome window opens to `https://muse.ai`. Sign in with your Meta account. The session is stored in a dedicated profile (`.muse-profile/`, git-ignored) and reused afterwards. When `muse_status` reports `"loggedIn": true`, you're ready.
+A Chrome window opens to `https://muse.ai`. Self-test reports state and closes;
+if you need time to sign in, start MCP and approve `muse_login` (waits up to five
+minutes by default). When `muse_status` reports `"loggedIn": true`, you're ready.
+The profile is resolved in this order: `MUSE_PROFILE_DIR`, an existing legacy
+`<repo>/.muse-profile`, then `%LOCALAPPDATA%/muse-chat-mcp/profile` on Windows or
+`${XDG_DATA_HOME:-~/.local/share}/muse-chat-mcp/profile` elsewhere. Existing logins
+are not moved or deleted. Treat this directory as a credential store.
 
 ---
 
 ## Use it as an MCP server
 
-### opencode
+### OpenCode V2 quickstart (MCP-only)
 
-Add to `~/.config/opencode/opencode.jsonc`:
+Merge into your own OpenCode config, using an absolute path (do not overwrite
+unrelated settings). This starts no HTTP listener and asks before every Muse tool:
 
 ```jsonc
 {
   "mcp": {
-    "muse": {
-      "type": "local",
-      "command": ["node", "/absolute/path/to/Muse-Chat-MCP/muse-server.mjs"],
-      "enabled": true,
-      "timeout": 300000
+    "servers": {
+      "muse": {
+        "type": "local",
+        "command": ["node", "/absolute/path/to/Muse-Chat-MCP/muse-server.mjs"],
+        "protocol": "legacy",
+        "environment": { "MUSE_SHIM_PORT": "0" },
+        "timeout": { "catalog": 30000, "execution": 600000 }
+      }
     }
-  }
+  },
+  "permissions": [
+    { "action": "muse_*", "resource": "*", "effect": "ask" }
+  ]
 }
 ```
 
-> The `timeout` is the **tool-listing** timeout at startup, not per-call — long `muse_chat` calls are fine.
+Then inspect `/mcps`, approve `muse_status`/`muse_login` as needed, and choose an
+explicit side thread before sending. `catalog` is tool listing; `execution`
+bounds calls. The SDK uses classic MCP, so `protocol: "legacy"` avoids V2 discovery
+probes spawning an extra local process. Full commented MCP+provider variant:
+[`examples/opencode.jsonc`](examples/opencode.jsonc). Official V2 references:
+[MCP](https://opencode.ai/docs/mcp-servers), [providers](https://opencode.ai/docs/providers).
 
 ### Claude Desktop
 
@@ -94,7 +124,7 @@ Add to `claude_desktop_config.json`:
     "muse": {
       "command": "node",
       "args": ["/absolute/path/to/Muse-Chat-MCP/muse-server.mjs"],
-      "env": { "MUSE_PROFILE_DIR": "/absolute/path/to/Muse-Chat-MCP/.muse-profile" }
+      "env": { "MUSE_SHIM_PORT": "0" }
     }
   }
 }
@@ -107,7 +137,7 @@ Add to `claude_desktop_config.json`:
 | `muse_status` | – | browser / login / composer state |
 | `muse_login` | `timeout_sec?` | waits for Meta sign-in to complete |
 | `muse_new_chat` | – | navigates to the home composer |
-| `muse_chat` | `prompt`, `timeout_sec?`, `new_thread?`, `files?`, `chat?` | `{ reply, messages, threadUrl, elapsedMs, … }` |
+| `muse_chat` | `prompt`, `timeout_sec?`, `new_thread?`, `files?`, `chat?`, `operation_id?` | `{ reply, messages, threadUrl, elapsedMs, usage?, timedOut?, needsApproval?, error?, … }` |
 | `muse_read_last` | – | latest assistant message (no send) |
 | `muse_chats` | `query?` | list chats (Main chat / Channels / Side chats), optional title filter |
 | `muse_open_chat` | `target` | open a chat (title, index, URL, or id) |
@@ -120,7 +150,7 @@ Typical flow: `muse_status` → (if needed `muse_login`) → `muse_chat { prompt
 
 ### Attachments (images & video)
 
-`muse_chat` accepts a `files` array — absolute paths or URLs — and attaches them to the
+`muse_chat` accepts a `files` array — local paths or HTTPS URLs — and attaches them to the
 message before sending:
 
 ```jsonc
@@ -138,6 +168,13 @@ List them, then target any one for reading or sending:
 - **MCP** — `muse_chats`, `muse_open_chat { target }`, `muse_read_chat { chat?, max? }`, and `muse_chat { …, chat }` where the target is a title, index, thread URL, or thread id.
 - **HTTP** — `GET /v1/muse/chats` (list) and `GET /v1/muse/chat?target=<name|index|url>&max=100` (read); send with header `x-muse-chat: <name|index|url>` (or body `chat`).
 - **CLI** — `--list-chats`, `--read [<chat>]`, `--chat <chat>`.
+
+Omitting the target continues the **current** thread (which may not be Main).
+`new_thread` / `x-muse-thread: new` takes precedence over a target. A send resolves,
+sends and collects atomically; a separate open followed by a later send is not a
+cross-client reservation. Filtered lists return the original `index`, not the
+position in the filtered result. Sidebar discovery remains known-flaky (observed
+counts can vary from 51 to 0); use a known same-origin thread URL when possible.
 
 > Muse can generate images/video **inside a chat** (it replies with share links) — use a
 > session read or the media tools to retrieve them.
@@ -157,7 +194,35 @@ Links are public (anyone with the link can view) but expire (~2 days) — downlo
 
 ## Use the OpenAI-compatible shim
 
-`muse-server.mjs` starts the shim automatically on **port 8787** (disable with `MUSE_SHIM_PORT=0`). Run it stand-alone (HTTP only, no MCP) with `node muse-server.mjs --serve-only`.
+The shim defaults to loopback **port 8787**, but starts only with a valid
+`MUSE_SHIM_TOKEN` (32–1024 printable non-space characters). Generate a random
+token locally and set the same value in the server and clients:
+
+```bash
+# POSIX shell; keep the value private, never commit it
+export MUSE_SHIM_TOKEN="$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
+node muse-server.mjs --serve-only
+```
+
+```powershell
+# PowerShell alternative
+$env:MUSE_SHIM_TOKEN = node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+node muse-server.mjs --serve-only
+```
+
+In MCP mode, a missing/invalid token disables only the shim and logs a warning;
+stdio MCP still works. `--serve-only` exits with an error instead. Use
+`MUSE_SHIM_PORT=0` for MCP-only. `MUSE_SHIM_ALLOW_INSECURE=1` explicitly bypasses
+auth for isolated dev/tests and logs WARNING; never use it with a private session
+on a shared network. Non-loopback bind is refused without that escape hatch.
+
+Every data route, including `/health`, needs `Authorization: Bearer <token>`.
+Only loopback Host headers (`127.0.0.1`, `localhost`, `[::1]`, optional port) are
+accepted. Browser origins are rejected by default; exact origins may be allowed
+with `MUSE_SHIM_ORIGINS=https://app.example,http://localhost:3000`. Allowed-origin
+OPTIONS preflight returns CORS metadata without a token, never session data;
+actual requests still require auth. POST requires `Content-Type: application/json`.
+There is no CORS `*`. Token holders can upload local files and read account data.
 
 | Route | Purpose |
 | --- | --- |
@@ -169,18 +234,21 @@ Links are public (anyone with the link can view) but expire (~2 days) — downlo
 | `GET /v1/muse/media?target=…` | media links in a chat (add `download=1` to save) |
 
 ```bash
-curl http://127.0.0.1:8787/v1/models
+curl http://127.0.0.1:8787/v1/models -H "Authorization: Bearer $MUSE_SHIM_TOKEN"
 
 curl http://127.0.0.1:8787/v1/chat/completions \
   -H "content-type: application/json" \
+  -H "Authorization: Bearer $MUSE_SHIM_TOKEN" \
+  -H "Idempotency-Key: unique-operation-123" \
   -d '{"model":"muse-spark-1.3","messages":[{"role":"user","content":"Summarize what Muse is in 2 sentences."}]}'
 ```
 
 ### Any OpenAI client
 
 ```python
+import os
 from openai import OpenAI
-client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key="muse-local")
+client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key=os.environ["MUSE_SHIM_TOKEN"])
 r = client.chat.completions.create(
     model="muse-spark-1.3",
     messages=[{"role": "user", "content": "Write a haiku about browsers."}],
@@ -190,17 +258,31 @@ for chunk in r:
     print(chunk.choices[0].delta.content or "", end="")
 ```
 
-### opencode provider
+### OpenCode V2 provider (optional)
+
+Enable port 8787 and pass `MUSE_SHIM_TOKEN` to the **same MCP process**, then add
+the provider below. See the commented example for the complete merge. Set the
+environment on the OpenCode background service, not just a newly opened client.
+Do not start a second bridge against the same profile. Provider sends are not
+protected by MCP tool `ask` rules; use only with explicit consent to send.
 
 ```jsonc
-"provider": {
+"providers": {
   "muse-local": {
-    "npm": "@ai-sdk/openai-compatible",
+    "package": "@opencode/ai/providers/openai-compatible",
     "name": "Muse (local shim)",
-    "options": { "baseURL": "http://127.0.0.1:8787/v1", "apiKey": "muse-local" },
+    "settings": {
+      "baseURL": "http://127.0.0.1:8787/v1",
+      "apiKey": "{env:MUSE_SHIM_TOKEN}",
+      "headerTimeout": 600000,
+      "chunkTimeout": 600000
+    },
     "models": {
-      "muse-spark-1.3": { "name": "Muse Spark 1.3" },
-      "muse": { "name": "Muse" }
+      "muse": {
+        "name": "Muse (UI alias)",
+        "capabilities": { "tools": false, "input": ["text"], "output": ["text"] },
+        "limit": { "context": 16384, "input": 12288, "output": 4096 }
+      }
     }
   }
 }
@@ -208,18 +290,40 @@ for chunk in r:
 
 ### Shim behavior
 
-- **Real streaming** — DOM text is re-emitted as OpenAI deltas. Only text that is a *monotonic extension* and has been stable for `MUSE_STREAM_QUIET_MS` (default 600 ms) is emitted; the remainder is flushed at the end. Each stream ends with exactly one `finish_reason`, then `[DONE]`.
-- **Tools** — prompt-injected. Tool schemas are embedded with a *decision-only* rule ("do not execute"), so Muse returns `{"tool_calls":[{"name","arguments"}]}` instead of trying to actually run the action. Parsed into OpenAI `tool_calls` (`finish_reason: "tool_calls"`). Best-effort, not a native function-calling API.
-- **Attachments** — send images/video via OpenAI multimodal content (`{"type":"image_url","image_url":{"url":…}}`) or a top-level `files` array (local paths / URLs / data-URIs). Muse sees them like a normal chat attachment.
-- **Plain message** — the shim sends the latest user message **verbatim**: no `### USER/### ASSISTANT` role markers and no "continue the conversation" wrapper. Muse flags roleplay-style wrappers as prompt-injection and refuses them, so the bridge never adds any. Prior context comes from Muse's own thread.
+- **Streaming** — an in-page `MutationObserver` keeps a DOM snapshot that the driver reads with one evaluate per tick (direct DOM read fallback when the observer is absent/stale); stable, monotonically growing text is re-emitted and each result carries `timings`/`pollStats`. A successful stream has exactly one `finish_reason`, then `[DONE]`. Target/file preparation errors stay JSON before SSE. Errors after headers emit `event: error` with `{"error":{…}}` then close, without a fake `stop` or `[DONE]`.
+- **Terminal failures** — non-stream timeout is 504, human approval is 409, assistant/send errors are 502 even with partial text. Inspect Muse before starting a different operation after uncertain send/timeout. No automatic approval or second send click occurs.
+- **Tools** — ignored with a log by default. `MUSE_ALLOW_PROMPT_TOOLS=1` opts into decision-only prompt injection and best-effort parsing, not native function calling or an execution sandbox. Keep model metadata `tools: false` by default.
+- **Attachments** — top-level `files` plus parts from only the latest user/tool message. Remote URLs and redirects must be HTTPS; local paths / `{path}` / base64 `{buffer,name,mimeType}` remain supported for trusted clients. `file:`, `data:` and HTTP URLs are rejected (use a buffer for inline bytes).
+- **Context** — system and developer text is joined with only the latest user/tool text, separated by blank lines. No role markers or conversation wrapper; earlier history is **not** replayed. Direct MCP prompts are verbatim; context resides in Muse's thread.
 - **Sessions** — target a chat with header `x-muse-chat: <title|index|url>` (or body `chat`); read chats via `GET /v1/muse/chats` and `GET /v1/muse/chat`.
 - **Headers** — `x-muse-thread: new` (navigate to `/` first), `x-muse-timeout-ms`.
+- **Usage** — the UI suffix (e.g. `243.2k in / 34 out`) is parsed before removal from reply/messages/deltas and returned as OpenAI usage. `k`/`m` UI counts may be rounded or cumulative upstream; they are not a verified billing record. If unavailable, both input/output fall back to `ceil(text.length / 4)` estimates (minimum 1).
+- **Models** — IDs from `/v1/models` are aliases for the currently selected Muse UI model, not a switch. Unknown IDs return 404 `model_not_found`.
+
+### Safe retries
+
+Send a unique `Idempotency-Key` per intended HTTP operation, or `operation_id` in
+MCP `muse_chat`. Same key + fingerprint joins an in-flight operation (even after
+dispatch) or replays the settled result/error for five minutes. Changed prompt,
+target, model or file digest with the same key returns 409. Local file/buffer
+bytes are hashed; remote attachments use URL identity (prefer immutable URLs).
+The ledger is bounded to 1,000 entries and records dispatch **before** Enter.
+
+No key means **no deduplication**, even for identical content. OpenCode/provider
+retries do not automatically supply stable per-operation keys; never configure a
+single constant key for every request. The ledger is memory-only: restart, TTL
+expiry and other bridge processes can send again. A failed/approval/timeout
+operation is replayed as that failure, not resumed or resent. Inspect the thread
+before issuing a new key. This is not an exactly-once upstream guarantee.
 
 ---
 
 ## Use the CLI
 
-`muse-cli.mjs` talks to the shim (reusing a running one, or auto-starting `--serve-only` and shutting it down after).
+`muse-cli.mjs` uses `MUSE_SHIM_TOKEN` for health and all requests, verifies the
+health `service` identity before reuse, and refuses unrelated responders. It may
+auto-start `--serve-only` when no listener exists, then shuts down only that child.
+A health timeout while the browser is busy does not trigger a second server.
 
 ```bash
 node muse-cli.mjs "Explain what a B-tree is in 2 sentences."          # streams to stdout
@@ -248,8 +352,11 @@ MCP client (Claude Desktop / opencode / …)      OpenAI client (SDK / opencode 
                        ▼
                  muse-driver.mjs        playwright-core
                        ▼
-        Chrome (dedicated profile ./.muse-profile)  ──►  https://muse.ai
+        Chrome (dedicated user-data profile)  ──►  https://muse.ai
 ```
+
+Full transaction, context, ledger and failure-mode contracts:
+[ARCHITECTURE.md](ARCHITECTURE.md).
 
 ### Why a browser driver?
 
@@ -265,7 +372,8 @@ Captured from a real session (endpoints + WS frames), Muse chat is **not** REST/
 | Frames | **encrypted binary** (Noise handshake), signed `auth_token`/`notary_token` in the WS URL |
 | `/api/falco` | telemetry only — **not** chat |
 
-So the only robust options are (1) drive the real browser (this project) or (2) re-implement the encrypted Noise client ([roadmap](#roadmap)).
+This project uses the real browser. A future transport would need a separate
+authorization, terms/legal and reliability review ([roadmap](#roadmap)).
 
 ### Selectors
 
@@ -283,45 +391,19 @@ So the only robust options are (1) drive the real browser (this project) or (2) 
 
 ---
 
-## Reproduce this yourself (HAR → coding agent)
+## Diagnostic capture safety
 
-You don't have to reverse-engineer anything by hand. Capture what the app actually does,
-then let a coding agent read it and write the bridge for you.
+Prefer synthetic tests and sanitized DOM/traffic summaries. If you need to inspect
+authenticated traffic, do it **locally** with tools you control and only for your
+own authorized account. A raw HAR may contain cookies, access tokens, signed
+WebSocket URLs, prompts and private files even when it looks innocuous. Do not
+upload it to a coding agent, chat or public issue; redaction must be manually
+checked before any sharing. Git ignore is only a guardrail, not secret protection.
 
-**Requirements: Google Chrome + some kind of coding agent** — Claude Code, OpenAI Codex,
-opencode, Cursor, Cline, Aider, … anything that can read files.
-
-1. **Open the app.** In Chrome, go to `https://muse.ai` and sign in with **your own** account.
-2. **Open DevTools.** Press `F12` → **Network** tab → tick **Preserve log**. Leave it open for
-   the whole session so the WebSocket frames get recorded.
-3. **Filter the traffic.** Click **Fetch/XHR** to see the HTTP calls, and **WS** to see the chat
-   WebSocket. Muse's chat is a **WebSocket**, not a REST call, so you want *both*.
-4. **Send a few prompts** (e.g. `hi`, `what can you do?`) so real traffic is recorded.
-5. **Export a HAR.** Right-click anywhere in the request list → **Save all as HAR with content**.
-   Pick the version **"with sensitive data"** — the sanitized export strips cookies and
-   WebSocket frames, which makes the capture useless.
-6. **Hand it to your coding agent.** Drop the file into your project (e.g. `captures/muse.har`)
-   and give the agent a prompt like this:
-
-   ```text
-   Analyze captures/muse.har from a web chat app and report:
-   1) The chat transport: REST/SSE vs WebSocket. List every relevant endpoint
-      (auth, session, wake, chat) and how authentication works (cookies? tokens?).
-   2) The WebSocket: URL, subprotocol, and whether frames are encrypted/binary —
-      e.g. a Noise handshake (X25519 + HKDF + AES-GCM + Ed25519) — plus the RPC method names.
-   3) The most robust way to build a local bridge that exposes this chat as
-      (a) an MCP tool and (b) an OpenAI-compatible /v1 endpoint, given there is no official API.
-   ```
-
-   The agent will read the HAR and tell you exactly what to build. In our capture it surfaced
-   `POST /api/auth/check`, `GET /api/session`, `POST /api/hatch/vm/wake`, and the **encrypted**
-   `wss://hatch.metaaivm.com/v1/noise` WebSocket with a `chat.stream` method — which is precisely
-   why this project **drives the real browser** instead of calling a REST API. If your agent
-   reaches the same conclusion, you're spot on.
-
-> [!WARNING]
-> A HAR "with sensitive data" contains your **session cookies and access tokens**. Never commit
-> it, never paste it into a chat, never share it. This repo's `.gitignore` already blocks `*.har`.
+If a session may have leaked, revoke/terminate active sessions through the
+account's security settings, sign in again, rotate `MUSE_SHIM_TOKEN` and inspect
+Git history/logs/backups for copies. Deleting the HAR does not revoke credentials.
+See [SECURITY.md](SECURITY.md) for private reporting.
 
 ---
 
@@ -329,8 +411,8 @@ opencode, Cursor, Cline, Aider, … anything that can read files.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `MUSE_PROFILE_DIR` | `./.muse-profile` | dedicated Chrome profile (holds your login) |
-| `MUSE_URL` | `https://muse.ai/` | app URL |
+| `MUSE_PROFILE_DIR` | existing legacy profile, else OS user-data path | dedicated Chrome profile (holds your login) |
+| `MUSE_URL` | `https://muse.ai/` | HTTPS app URL; origin allowlist for thread navigation |
 | `MUSE_CHANNEL` | `chrome` | `chrome` or `msedge` |
 | `MUSE_HEADLESS=1` | off | run headless (log in headed first) |
 | `MUSE_CDP` | – | attach to an existing Chrome at this URL (e.g. `http://127.0.0.1:9222`) instead of launching |
@@ -338,6 +420,10 @@ opencode, Cursor, Cline, Aider, … anything that can read files.
 | `MUSE_LAUNCH_TIMEOUT_MS` | `60000` | launch / navigation timeout |
 | `MUSE_SHIM_PORT` | `8787` | shim port (`0` disables the shim) |
 | `MUSE_SHIM_HOST` | `127.0.0.1` | shim bind host |
+| `MUSE_SHIM_TOKEN` | – | required 32–1024 printable non-space character Bearer secret for HTTP |
+| `MUSE_SHIM_ALLOW_INSECURE=1` | off | explicit dev-only auth bypass / remote-bind escape hatch, logs WARNING |
+| `MUSE_SHIM_ORIGINS` | none | comma-separated exact browser origins (no trailing slash); CLI without Origin unaffected |
+| `MUSE_ALLOW_PROMPT_TOOLS=1` | off | opt-in experimental decision-only prompt tool schemas |
 | `MUSE_SHIM_TIMEOUT_MS` | `240000` | default shim request timeout |
 | `MUSE_SHIM_MODELS` | `muse-spark-1.3,muse-spark-1.3-contributor,muse` | advertised model ids |
 | `MUSE_SHIM_URL` | `http://127.0.0.1:8787/v1` | shim base url used by the CLI |
@@ -352,21 +438,51 @@ opencode, Cursor, Cline, Aider, … anything that can read files.
 - **Empty reply / `timedOut`** → raise `timeout_sec`; agent tasks (browsing, VM work) can take minutes. `needsApproval: true` means Muse is waiting on an in-app approval you must click.
 - **Chrome profile locked** → expected if a Chrome already uses `.muse-profile`. The driver auto-attaches to `http://127.0.0.1:9222` in that case; otherwise close that window, or start Chrome with `--remote-debugging-port=9222` and set `MUSE_CDP`.
 - **`npm` blocked in PowerShell** → call `& "C:\Program Files\nodejs\npm.cmd"` instead of `npm`.
+- **401 / shim disabled** → set the same valid `MUSE_SHIM_TOKEN` on bridge and client; MCP-only needs no token with `MUSE_SHIM_PORT=0`.
+- **Approval / uncertain send** → inspect the exact Muse thread and requested action; do not automatically resend with a new key or click approval.
 
 ## Limitations
 
-- **One conversation.** Muse is a single persistent thread; the in-app "new chat" control is unreliable. The shim sends the full transcript each call; `x-muse-thread: new` navigates to `/` first (best-effort fresh context).
-- **Serialized** — one browser, requests run one at a time (auto-queued).
-- **Tool calling is prompt-injected** — best-effort, not a native function-calling API.
+- **Stateful context** — only the latest turn plus system/developer text is sent; context lives in the selected Muse thread, not an OpenAI transcript replay. New-thread creation is best-effort UI automation.
+- **One serialized browser** — no cross-client implicit-thread isolation, queue bounds on waiting time, or protection across separate processes. Use explicit targets and one process per profile/CDP page.
+- **Model IDs are aliases**, not a UI-model switch. Conservative OpenCode limits are client budgets, not measured upstream model limits.
+- **Usage** may be rounded UI data; when missing it is a length/4 estimate, not metering proof.
+- **Chat listing is flaky** (observed 51 vs 0 rows); original row indices are retained but can change after UI reordering. No selector changes without DOM evidence.
+- **Tool decisions are opt-in prompt injection**, not native calls; in-app approval must remain human-controlled.
+- **Retry ledger is memory-only**, explicit-key only, five-minute replay after settlement. No exactly-once guarantee after restarts/TTL or unkeyed provider retries.
 - **DOM-driven** — a Muse UI change can break selectors; `muse_dump_dom` is the escape hatch.
+
+## Development and release checks
+
+```bash
+npm ci
+node --check muse-server.mjs
+node --check muse-driver.mjs
+node --check muse-openai-shim.mjs
+node --check muse-cli.mjs
+node --test test/
+npm pack --dry-run
+git diff --check
+```
+
+Tests use fake browsers/drivers and a synthetic local HTTP listener, never a
+live Muse send or login. CI covers Node 18/20/22 on Ubuntu and Windows. The npm
+`files` allowlist excludes profiles, dependencies, downloads and captures.
+
+Release note: `muse-chat-mcp` remains the upstream package name; a registry lookup
+during preparation returned 404 (not published/unclaimed **at that time**, not a
+reservation). This fork has not been published and this patch does not authorize
+publication. Before release, recheck ownership/name, identify the actual public
+fork URL and private security contact, audit the lockfile/packed artifact and
+obtain legal/terms review. Upstream repository metadata and copyright are retained.
 
 ---
 
 ## Roadmap
 
-- [ ] **Phase 2 — headless Noise client.** Talk to Muse directly over `wss://hatch.metaaivm.com/v1/noise` (X25519 + HKDF + AES‑GCM + Ed25519) with a `MUSE_TRANSPORT=noise|browser` switch, keeping the browser driver as fallback.
+- [ ] Evaluate a supported official API or alternative transport only after authorization, ToS/legal and account-safety review; retain browser fallback and transaction contracts.
 - [ ] Native tool-calling passthrough for clients that support it.
-- [ ] Multi-thread support when Muse exposes a reliable switch.
+- [ ] Improve sidebar discovery only with current sanitized DOM evidence; durable retry recovery would require a separate design.
 
 ## Disclaimer
 
