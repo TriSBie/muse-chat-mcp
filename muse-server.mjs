@@ -40,6 +40,7 @@ const wrap = (fn) => async (args, extra) => {
   try {
     const result = await fn(args || {})
     if (sessionId && result && typeof result === 'object' && result.threadUrl) {
+      if (sessionThreads.size >= 500) sessionThreads.delete(sessionThreads.keys().next().value)
       sessionThreads.set(sessionId, result.threadUrl)
     }
     return asText(result)
@@ -65,7 +66,7 @@ function mcpChatOut(r) {
 export function buildServer() {
   const server = new McpServer({
     name: 'muse',
-    version: '0.2.0',
+    version: '0.2.1',
     instructions: [
       'Muse web bridge: one shared browser, actions are serialized — do not parallelize.',
       'Call muse_status first; if loggedIn=false, muse_login opens a headed Chrome window for the user to sign in.',

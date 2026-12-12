@@ -4,6 +4,33 @@ All notable changes to this fork are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow SemVer-like
 0.x milestones (breaking changes may occur in minor bumps while pre-1.0).
 
+## [0.2.1] — 2026-12-12
+
+### Added
+- Approval text surfaced with `needsApproval` results (and in shim 409
+  errors) so the waiting request is visible without opening the browser.
+- Attachment waits are condition-based (composer shows the file names,
+  verified live) instead of fixed sleeps, with the old bounded sleep as
+  fallback.
+- `listChats` scrolls the load-more sentinel until the row count stops
+  growing, so older side chats are not silently missing.
+- Adaptive streaming poll: 150ms ticks when the in-page observer snapshot
+  is active, 300ms on the legacy locator path.
+- Attachment size cap (50MB) and fetch timeout on remote attachments.
+- Warning when `MUSE_URL` points at a non-`muse.ai` origin.
+- Dependabot configuration; SHA-pinned GitHub Actions in CI and Pages
+  workflows; `npm audit --audit-level=high` gate in CI.
+
+### Fixed
+- `/health` reads a queue-free status snapshot instead of waiting behind
+  a running chat; serve-only mode gets proper shutdown handlers.
+- Hardcoded CDP fallback on port 9222 is gated behind
+  `MUSE_CDP_FALLBACK=1` with a warning; `MUSE_CDP` must be loopback.
+- Origin is asserted after every navigation (post-redirect), covering
+  read paths as well as sends.
+- `timings.last_change` clock mix-up (Date.now vs performance.now).
+- OpenCode `sessionID` correlation is retained (bounded, diagnostics only).
+
 ## [0.2.0] — 2026-12-12
 
 Hardening + OpenCode V2 optimization fork (based on upstream `6c00e8c`, MIT;

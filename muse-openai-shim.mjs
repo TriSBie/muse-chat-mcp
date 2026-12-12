@@ -181,7 +181,7 @@ function sendError(res, status, message, type = 'invalid_request_error', code = 
 }
 
 function terminalError(r) {
-  if (r.needsApproval) return Object.assign(new Error('Muse requires human approval in the browser; the reply is incomplete'), { statusCode: 409, code: 'approval_required' })
+  if (r.needsApproval) return Object.assign(new Error(`Muse requires human approval in the browser; the reply is incomplete${r.approvalText ? `: ${String(r.approvalText).slice(0, 200)}` : ''}`), { statusCode: 409, code: 'approval_required' })
   if (r.timedOut) return Object.assign(new Error('Muse reply timed out; retry only with the same idempotency key to avoid duplicate sends'), { statusCode: 504, code: 'muse_timeout' })
   if (r.error) return Object.assign(new Error(`Muse error: ${redactError(r.error)}`), { statusCode: 502, code: 'muse_error' })
   return null

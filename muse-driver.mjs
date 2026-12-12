@@ -44,6 +44,7 @@ export const SELECTORS = {
   user: '[data-message-item][data-message-role="user"]',
   errorNotice: '[data-testid="assistant-response-error-notice"]',
   approvalStack: '[data-hatch-composer-approval-stack]',
+  loadMoreSentinel: '[data-testid="active-side-chat-load-more-sentinel"]',
 }
 
 const APP_URL = process.env.MUSE_URL || 'https://muse.ai/'
@@ -63,6 +64,7 @@ const LAUNCH_TIMEOUT = Number(process.env.MUSE_LAUNCH_TIMEOUT_MS || 60000)
 // a mid-generation "skeleton" that Muse later rewrites (which would duplicate in
 // an append-only SSE stream).
 const STREAM_QUIET_MS = Number(process.env.MUSE_STREAM_QUIET_MS || 600)
+const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const OPERATION_TTL_MS = 5 * 60 * 1000
@@ -103,7 +105,7 @@ function stripUsageSuffix(text) {
 // the snapshot directly from the DOM and reinstalls the observer.
 // NOTE: this function is serialized by Playwright and runs in the page — it
 // must stay self-contained (no references to Node-side helpers).
-function _museCapSync({ sel, before = 0, install = false }) {
+export function _museCapSync({ sel, before = 0, install = false, countOnly = false }) {
   try {
     const rootOk = () => !!(window.__museCapRoot && window.__museCapRoot.isConnected)
     if (install || !window.__museCapObs || !rootOk()) {
@@ -115,12 +117,14 @@ function _museCapSync({ sel, before = 0, install = false }) {
           try {
             const a = [...document.querySelectorAll(sel.assistant)]
             const errEl = document.querySelector(sel.errorNotice)
+            const apprEl = document.querySelector(sel.approvalStack)
             window.__museCap = {
               texts: a.map((e) => e.innerText || e.textContent || ''),
               count: a.length,
               stop: !!document.querySelector(sel.stopButton),
               error: errEl ? (errEl.innerText || errEl.textContent || 'assistant error') : null,
-              approval: !!document.querySelector(sel.approvalStack),
+              approval: !!apprEl,
+              approvalText: apprEl ? ((apprEl.innerText || apprEl.textContent || '').trim().slice(0, 500) || null) : null,
             }
           } catch {}
         }
@@ -134,17 +138,19 @@ function _museCapSync({ sel, before = 0, install = false }) {
     }
     const cap = window.__museCap
     if (cap && rootOk() && Array.isArray(cap.texts)) {
-      return { stop: cap.stop ? 1 : 0, count: cap.count, texts: cap.texts.slice(before), error: cap.error || null, approval: !!cap.approval, observer: true }
+      return { stop: cap.stop ? 1 : 0, count: cap.count, texts: countOnly ? [] : cap.texts.slice(before), error: cap.error || null, approval: !!cap.approval, approvalText: cap.approvalText || null, observer: true }
     }
   } catch {}
   const assistants = [...document.querySelectorAll(sel.assistant)]
   const errEl = document.querySelector(sel.errorNotice)
+  const apprEl = document.querySelector(sel.approvalStack)
   return {
     stop: document.querySelector(sel.stopButton) ? 1 : 0,
     count: assistants.length,
-    texts: assistants.slice(before).map((e) => e.innerText || e.textContent || ''),
+    texts: countOnly ? [] : assistants.slice(before).map((e) => e.innerText || e.textContent || ''),
     error: errEl ? (errEl.innerText || errEl.textContent || 'assistant error') : null,
-    approval: !!document.querySelector(sel.approvalStack),
+    approval: !!apprEl,
+    approvalText: apprEl ? ((apprEl.innerText || apprEl.textContent || '').trim().slice(0, 500) || null) : null,
     observer: false,
   }
 }
@@ -165,6 +171,9 @@ export class MuseDriver {
   constructor({ appUrl = APP_URL } = {}) {
     this.appUrl = new URL(appUrl)
     if (this.appUrl.protocol !== 'https:' || this.appUrl.username || this.appUrl.password) throw new Error('MUSE_URL must be an HTTPS URL without credentials')
+    if (this.appUrl.origin !== 'https://muse.ai') {
+      console.error(`[muse-driver] WARNING: MUSE_URL origin is ${this.appUrl.origin}, not https://muse.ai — prompts will be typed into that origin. Only do this with an origin you trust.`)
+    }
     this.ctx = null
     this.page = null
     this.browser = null
@@ -428,7 +437,7 @@ export class MuseDriver {
         await btn.first().click({ timeout: 5000 })
         await this._waitThreadSettled(p, hrefBefore)
         await this.waitForComposer()
-        return { ok: true, url: p.url() }
+        return { ok: true, fresh: true, url: p.url() }
       }
     } catch { /* fall through */ }
     await this._gotoChecked(p, this.appUrl.href)
@@ -454,6 +463,7 @@ export class MuseDriver {
 
       if (e.buffer) {
         const buf = Buffer.isBuffer(e.buffer) ? e.buffer : Buffer.from(e.buffer, 'base64')
+        if (buf.length > MAX_ATTACHMENT_BYTES) throw new Error(`Attachment too large (max ${MAX_ATTACHMENT_BYTES / 1024 / 1024}MB): ${e.name || 'buffer'}`)
         out.push({ name: e.name || 'file', mimeType: e.mimeType || 'application/octet-stream', buffer: buf })
         continue
       }
@@ -464,7 +474,7 @@ export class MuseDriver {
         // Check every redirect too: an HTTPS URL must not downgrade to HTTP.
         let res
         for (let redirects = 0; ; redirects++) {
-          res = await fetch(url, { redirect: 'manual' })
+          res = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(30000) })
           if (![301, 302, 303, 307, 308].includes(res.status)) break
           await res.body?.cancel()
           if (redirects >= 5 || !res.headers.get('location')) throw new Error('Attachment redirect limit exceeded')
@@ -472,13 +482,26 @@ export class MuseDriver {
           if (url.protocol !== 'https:' || url.username || url.password) throw new Error('Attachment redirect must remain HTTPS without credentials')
         }
         if (!res.ok) throw new Error(`Failed to fetch attachment: HTTP ${res.status}`)
+        const declared = Number(res.headers.get('content-length'))
+        if (Number.isFinite(declared) && declared > MAX_ATTACHMENT_BYTES) throw new Error(`Attachment too large (max ${MAX_ATTACHMENT_BYTES / 1024 / 1024}MB): ${url.href}`)
         const buf = Buffer.from(await res.arrayBuffer())
+        if (buf.length > MAX_ATTACHMENT_BYTES) throw new Error(`Attachment too large (max ${MAX_ATTACHMENT_BYTES / 1024 / 1024}MB): ${url.href}`)
         let name = e.name
         if (!name) { try { name = decodeURIComponent(new URL(e.url).pathname.split('/').pop()) || 'attachment' } catch { name = 'attachment' } }
         out.push({ name, mimeType: res.headers.get('content-type') || e.mimeType || 'application/octet-stream', buffer: buf })
         continue
       }
-      if (e.path) out.push(e.path)
+      if (e.path) {
+        try {
+          const st = fs.statSync(e.path)
+          if (st.isFile() && st.size > MAX_ATTACHMENT_BYTES) throw new Error(`Attachment too large (max ${MAX_ATTACHMENT_BYTES / 1024 / 1024}MB): ${path.basename(e.path)}`)
+        } catch (err) {
+          if (String(err?.message || err).includes('Attachment too large')) throw err
+          // Missing/unreadable paths keep the previous behaviour: Playwright's
+          // setInputFiles surfaces the real error at attach time.
+        }
+        out.push(e.path)
+      }
     }
     return out
   }
@@ -495,7 +518,7 @@ export class MuseDriver {
     await this.gotoApp()
     await this.waitForComposer()
     await p.locator(SELECTORS.fileInput).first().setInputFiles(payloads)
-    await sleep(600) // let the app register the attachment(s)
+    await this._waitAttachmentsNamed(p, payloads, 600)
     return { ok: true, count: payloads.length }
   }
 
@@ -542,11 +565,11 @@ export class MuseDriver {
   // when available) or a direct DOM read computed in the same evaluate.
   // Pages without evaluate (unit-test fakes) fall back to the legacy locator
   // reads so the old semantics are preserved exactly.
-  async _capSync(page, before, stats) {
+  async _capSync(page, before, stats, countOnly = false) {
     if (typeof page.evaluate === 'function') {
       try {
         stats.evaluateCalls++
-        const s = await page.evaluate(_museCapSync, { sel: SELECTORS, before })
+        const s = await page.evaluate(_museCapSync, { sel: SELECTORS, before, countOnly })
         if (s && Array.isArray(s.texts)) {
           if (s.observer) stats.observerTicks++
           else stats.fallbackTicks++
@@ -563,7 +586,63 @@ export class MuseDriver {
       error = await page.locator(SELECTORS.errorNotice).first().innerText().catch(() => 'assistant error')
     }
     const approval = (await page.locator(SELECTORS.approvalStack).count()) > 0
-    return { stop, count: n, texts, error, approval, observer: false }
+    let approvalText = null
+    if (approval) {
+      try { approvalText = ((await page.locator(SELECTORS.approvalStack).first().innerText()).trim().slice(0, 500)) || null } catch { /* ignore */ }
+    }
+    return { stop, count: n, texts, error, approval, approvalText, observer: false }
+  }
+
+  // After setInputFiles the app consumes the input immediately and renders a
+  // chip labelled with each file name in the composer (verified live). Wait
+  // for those names (bounded by the old fixed sleep) instead of sleeping
+  // blind; pages without waitForFunction keep the legacy sleep.
+  async _waitAttachmentsNamed(p, payloads, timeoutMs) {
+    const names = payloads.map((x) => (typeof x === 'string' ? path.basename(x) : x?.name)).filter(Boolean)
+    if (typeof p.waitForFunction === 'function' && names.length) {
+      try {
+        await p.waitForFunction(({ sel, names }) => {
+          const r = document.querySelector(sel)
+          if (!r) return false
+          const t = r.textContent || ''
+          return names.every((n) => t.includes(n))
+        }, { sel: SELECTORS.composerRoot, names }, { timeout: timeoutMs })
+        return
+      } catch { /* bounded wait elapsed; proceed like the old sleep did */ }
+      return
+    }
+    await sleep(timeoutMs)
+  }
+
+  // Baseline must be taken AFTER the transcript finished rendering, not
+  // merely after the composer appeared: on a cold navigation the composer
+  // is visible while history is still streaming in, and counting then
+  // mistakes the last old assistant message for the new reply (caught live
+  // by the CLI autostart selfcheck). Wait for the rendered count to hold
+  // steady; an empty new thread settles after two zero checks.
+  async _waitBaseline(page, stats, { allowZero = false } = {}) {
+    if (typeof page.evaluate !== 'function') {
+      return page.locator(SELECTORS.assistant).count()
+    }
+    let last = -1
+    let zeroStable = 0
+    const start = Date.now()
+    while (Date.now() - start < 8000) {
+      const snap = await this._capSync(page, 0, stats, true)
+      if (snap.count === last) {
+        if (snap.count > 0) return snap.count
+        // Zero is only trusted for a genuinely new thread: on a cold load
+        // the composer renders BEFORE the transcript, so a stable zero here
+        // usually means history is still streaming in (caught live: the
+        // previous assistant message was mistaken for the new reply).
+        if (allowZero && ++zeroStable >= 2) return 0
+      } else {
+        zeroStable = 0
+      }
+      last = snap.count
+      await sleep(250)
+    }
+    return Math.max(last, 0)
   }
 
   async _composerTick(page, stats) {
@@ -610,7 +689,8 @@ export class MuseDriver {
     const hasFiles = Array.isArray(files) && files.length > 0
     if ((!prompt || !prompt.trim()) && !hasFiles) throw new Error('prompt is empty')
     const p = await this.requirePage()
-    if (newThread) await this._newChat()
+    let freshThread = false
+    if (newThread) freshThread = (await this._newChat())?.fresh === true
     else if (chat !== undefined && chat !== null && chat !== '') await this._openChat(chat)
     else await this.gotoApp()
     await this.waitForComposer()
@@ -632,11 +712,11 @@ export class MuseDriver {
       const payloads = await this._toFilePayloads(files)
       if (payloads.length) {
         await p.locator(SELECTORS.fileInput).first().setInputFiles(payloads)
-        await sleep(800) // let the app ingest + preview the attachment(s)
+        await this._waitAttachmentsNamed(p, payloads, 800)
       }
     }
 
-    const before = await p.locator(SELECTORS.assistant).count()
+    const before = await this._waitBaseline(p, pollStats, { allowZero: freshThread })
 
     // Focus + fill the composer. insertText is O(1) for big prompts;
     // fall back to per-key typing if the editor ignores it. When the page
@@ -703,11 +783,13 @@ export class MuseDriver {
     let stableSince = Date.now()
     let timedOut = false
     let usage
+    let approvalText = null
 
     while (Date.now() < deadline) {
       pollStats.ticks++
       const snap = await this._capSync(p, before, pollStats)
       const stop = snap.stop
+      if (snap.approvalText) approvalText = snap.approvalText
       if (stop > 0) started = true
       const n = snap.count
       if (n > before) {
@@ -738,7 +820,9 @@ export class MuseDriver {
         break
       }
       if (snap.approval) { mark('settled'); break }
-      await sleep(300)
+      // Observer-backed ticks are cheap (one snapshot read): poll a bit
+      // faster for lower first-delta latency. Legacy locator ticks stay 300ms.
+      await sleep(snap.observer ? 150 : 300)
     }
     if (timings.settled === undefined) mark('settled')
     if (Date.now() >= deadline) timedOut = true
@@ -775,7 +859,7 @@ export class MuseDriver {
       ...(usage ? { usage } : {}),
       ...(this.lastError ? { error: this.lastError } : {}),
       ...(timedOut ? { timedOut: true } : {}),
-      ...(needsApproval ? { needsApproval: true } : {}),
+      ...(needsApproval ? { needsApproval: true, ...(approvalText ? { approvalText } : {}) } : {}),
     }
   }
 
@@ -909,13 +993,37 @@ export class MuseDriver {
     const p = await this.requirePage()
     await this.gotoApp()
     await this._ensureThreadRows(p)
-    let chats = await p.locator(SELECTORS.threadRow).evaluateAll((els) =>
+    const readRows = () => p.locator(SELECTORS.threadRow).evaluateAll((els) =>
       els.map((el, index) => ({
         index,
         title: (el.innerText || '').replace(/\s+/g, ' ').replace(/\s*More thread actions\s*$/i, '').trim(),
         active: el.getAttribute('aria-current') === 'page' || el.getAttribute('aria-selected') === 'true',
       })).filter((c) => c.title),
     )
+    let chats = await readRows()
+    // Rows stream in through a load-more sentinel (observed live: ~26 rows
+    // first, ~51 after loading). Scroll it into view until the count stops
+    // growing (bounded), so older chats are not silently missing.
+    if (typeof p.waitForFunction === 'function' && typeof p.evaluate === 'function') {
+      for (let i = 0; i < 12; i++) {
+        const prev = chats.length
+        let found = false
+        try {
+          found = await p.evaluate((sel) => {
+            const s = document.querySelector(sel)
+            if (!s) return false
+            s.scrollIntoView({ block: 'center' })
+            return true
+          }, SELECTORS.loadMoreSentinel)
+        } catch { break }
+        if (!found) break
+        try {
+          await p.waitForFunction(({ sel, prev }) => document.querySelectorAll(sel).length > prev, { sel: SELECTORS.threadRow, prev }, { timeout: 1500 })
+        } catch { break }
+        chats = await readRows()
+        if (chats.length === prev) break
+      }
+    }
     if (query) {
       const q = String(query).toLowerCase()
       chats = chats.filter((c) => c.title.toLowerCase().includes(q))

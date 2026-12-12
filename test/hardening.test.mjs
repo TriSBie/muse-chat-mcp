@@ -7,7 +7,7 @@ import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { Readable } from 'node:stream'
 import test from 'node:test'
-import { driver, MuseDriver, SELECTORS, parseUsage, redactError, resolveProfileDir } from '../muse-driver.mjs'
+import { driver, MuseDriver, SELECTORS, parseUsage, redactError, resolveProfileDir, _museCapSync } from '../muse-driver.mjs'
 import { startShim } from '../muse-openai-shim.mjs'
 
 test('readLast strips only a standalone usage suffix', async (t) => {
@@ -612,7 +612,7 @@ test('error redaction removes URL userinfo, queries and fragments', () => {
 // timings/pollStats on the result, and observer teardown after the run.
 test('evaluate tick uses observer snapshot, returns timings/pollStats and cleans up', async (t) => {
   const raw = 'STREAMOK-9\n\n12k in / 34 out'
-  const state = { stop: true }
+  const state = { stop: true, show: false }
   const el = { innerText: raw, textContent: raw }
   const win = {}
   const fakeDoc = {
@@ -622,7 +622,7 @@ test('evaluate tick uses observer snapshot, returns timings/pollStats and cleans
       if (s === SELECTORS.editor) return { innerText: '' }
       return null
     },
-    querySelectorAll: (s) => (s === SELECTORS.assistant ? [el] : []),
+    querySelectorAll: (s) => (s === SELECTORS.assistant ? (state.show ? [el] : []) : []),
   }
   let observer = null
   class FakeObserver {
@@ -639,7 +639,7 @@ test('evaluate tick uses observer snapshot, returns timings/pollStats and cleans
     url: () => 'https://muse.ai/',
     evaluate: async (fn, arg) => fn(arg),
     keyboard: {
-      press: async () => { state.stop = false; observer?.cb() },
+      press: async () => { state.stop = false; state.show = true; observer?.cb() },
       insertText: async () => {},
       type: async () => {},
     },
@@ -773,6 +773,54 @@ test('_ensureThreadRows clicks the Side chats toggle when rows are absent', asyn
   await local._ensureThreadRows(page)
   assert.equal(clicked, true)
   assert.equal(waits, 2)
+})
+
+test('_museCapSync direct read surfaces approval text', async (t) => {
+  const el = { innerText: 'hello', textContent: 'hello' }
+  globalThis.window = {}
+  globalThis.document = {
+    querySelectorAll: (s) => (s === SELECTORS.assistant ? [el] : []),
+    querySelector: (s) => {
+      if (s === SELECTORS.approvalStack) return { innerText: 'Muse wants to send an email', textContent: '' }
+      return null
+    },
+    body: { isConnected: true },
+  }
+  globalThis.MutationObserver = class { observe() {} disconnect() {} }
+  t.after(() => { delete globalThis.window; delete globalThis.document; delete globalThis.MutationObserver })
+  const snap = _museCapSync({ sel: SELECTORS, before: 0, install: false })
+  assert.equal(snap.approval, true)
+  assert.match(snap.approvalText, /send an email/)
+})
+
+test('remote attachment over the size cap is rejected by content-length before reading body', async (t) => {
+  const local = new MuseDriver()
+  t.mock.method(globalThis, 'fetch', async () => new Response('x', { status: 200, headers: { 'content-length': String(60 * 1024 * 1024) } }))
+  await assert.rejects(() => local._toFilePayloads([{ url: 'https://files.example/big.bin' }]), /too large/)
+})
+
+test('_waitAttachmentsNamed waits for names via waitForFunction when available', async (t) => {
+  const local = new MuseDriver()
+  let calls = 0
+  const page = { waitForFunction: async (fn, arg) => { calls++; assert.equal(arg.sel, SELECTORS.composerRoot); assert.deepEqual(arg.names, ['a.txt']) } }
+  await local._waitAttachmentsNamed(page, ['C:\\tmp\\a.txt'], 800)
+  assert.equal(calls, 1)
+})
+
+test('_waitBaseline waits for the rendered count to hold steady (cold-load guard)', async (t) => {
+  t.mock.method(globalThis, 'setTimeout', (fn) => { fn(); return 0 })
+  const stats = () => ({ ticks: 0, evaluateCalls: 0, observerTicks: 0, fallbackTicks: 0 })
+  const page = { evaluate: async () => ({}) } // presence switches _waitBaseline to the snapshot path
+
+  const growing = new MuseDriver()
+  const seq = [0, 3, 5, 5]
+  let i = 0
+  t.mock.method(growing, '_capSync', async () => ({ count: seq[Math.min(i++, seq.length - 1)] }))
+  assert.equal(await growing._waitBaseline(page, stats()), 5)
+
+  const empty = new MuseDriver()
+  t.mock.method(empty, '_capSync', async () => ({ count: 0 }))
+  assert.equal(await empty._waitBaseline(page, stats(), { allowZero: true }), 0)
 })
 
 test('second shim on same port degrades without crashing the process', async (t) => {
