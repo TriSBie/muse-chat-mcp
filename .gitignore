@@ -1,5 +1,6 @@
 # deps
 node_modules/
+*.tgz
 
 # the dedicated Chrome profile that holds YOUR login — never commit this
 .muse-profile/

@@ -1045,7 +1045,10 @@ export class MuseDriver {
   }
 
   async _downloadMedia(urls, dir) {
-    const outDir = dir || path.join(__dirname, 'downloads')
+    // Default beside the Chrome profile (user-data area), NOT inside the
+    // repo checkout: downloaded media is private output, and the repo tree
+    // is the place most likely to be synced/shared by accident.
+    const outDir = dir || path.join(path.dirname(PROFILE_DIR), 'downloads')
     fs.mkdirSync(outDir, { recursive: true })
     const p = this.page
     const saved = []

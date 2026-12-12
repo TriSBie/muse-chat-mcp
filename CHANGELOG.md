@@ -1,0 +1,65 @@
+# Changelog
+
+All notable changes to this fork are documented here. Format follows
+[Keep a Changelog](https://keepachangelog.com/); versions follow SemVer-like
+0.x milestones (breaking changes may occur in minor bumps while pre-1.0).
+
+## [0.2.0] — 2026-12-12
+
+Hardening + OpenCode V2 optimization fork (based on upstream `6c00e8c`, MIT;
+see NOTICE.md). Highlights over upstream:
+
+### Added
+- Atomic browser transactions: target resolution, send and reply collection
+  run in one serialized queue entry (`onReady` inside the transaction), so
+  concurrent requests can never cross into each other's chats.
+- Startup error handling for the HTTP shim: a taken port (`EADDRINUSE`)
+  degrades to MCP-only instead of crashing the whole server process.
+- Authenticated shim: Bearer token (fail-closed when unconfigured),
+  loopback `Host` allowlist, browser-origin allowlist (no wildcard CORS),
+  JSON content-type enforcement, slim `/health` (service/version/readiness
+  only, served from a queue-free snapshot).
+- Origin checks on every navigation outcome, including post-redirect
+  assertion on read paths; loopback-only validation for `MUSE_CDP`.
+- Idempotency ledger (`Idempotency-Key` / MCP `operation_id`): same key +
+  same request joins or replays, changed fingerprint conflicts, uncertain
+  dispatches are never silently resent.
+- Real stream capture: single-evaluate ticks backed by an in-page
+  `MutationObserver` snapshot with direct-DOM fallback, plus `timings` /
+  `pollStats` instrumentation on driver results.
+- Real Muse usage parsed from the UI suffix and returned as token counts.
+- Server `instructions`, `readOnlyHint` annotations, `MUSE_TOOLSET=core`
+  slim registration, `MUSE_DEBUG_TIMINGS` gating for MCP output.
+- OpenCode V2 example config (correct timeouts, `codemode`, split
+  permissions), `ARCHITECTURE.md`, `SECURITY.md`, `docs/POLICY.md`,
+  `NOTICE.md`, GitHub Actions CI, Dependabot.
+
+### Changed
+- Settle fast-path: stop-button disappearance + stable text settles in
+  ~300ms instead of 1200/2500ms; condition-based composer fill and
+  check-first send confirmation replace blind sleeps.
+- `muse_read_chat` is budgeted (default 20 messages, ~12000 chars total,
+  2000 chars per message, computed in-page); `muse_dump_dom` slices
+  in-page with a 4000-char default.
+- MCP chat results no longer duplicate the reply (`messages[]` stripped;
+  timings stripped unless debugging).
+- Hardcoded CDP fallback on port 9222 is gated behind
+  `MUSE_CDP_FALLBACK=1` with a warning.
+- Media downloads default to `downloads/` beside the Chrome profile
+  (user-data area) instead of inside the repo checkout.
+- Upgraded `zod` to `^4.6.7` (`npm audit` clean; single deduped copy).
+
+### Fixed
+- SSE streams no longer end without `finish_reason` on target errors
+  (JSON 502 before dispatch instead); timeouts/approvals are never
+  reported as a fake successful `stop`.
+- `listChats`/`openChat` ensure the "Side chats" panel is open before
+  reading rows (root cause of intermittent empty chat lists).
+- Shim/CLI identity checks: CLI refuses unrelated listeners on the shim
+  port and warns on version mismatch.
+
+## [0.1.0] — upstream base (`6c00e8c`)
+
+Initial MCP server + OpenAI-compatible shim driving a logged-in Chrome via
+Playwright, with chat/session/media tools and a CLI. See upstream history
+for details; this fork preserves that history and attribution.

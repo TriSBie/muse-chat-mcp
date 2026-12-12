@@ -65,7 +65,7 @@ function mcpChatOut(r) {
 export function buildServer() {
   const server = new McpServer({
     name: 'muse',
-    version: '0.1.0',
+    version: '0.2.0',
     instructions: [
       'Muse web bridge: one shared browser, actions are serialized — do not parallelize.',
       'Call muse_status first; if loggedIn=false, muse_login opens a headed Chrome window for the user to sign in.',
@@ -189,7 +189,7 @@ export function buildServer() {
       inputSchema: {
         chat: z.union([z.string(), z.number()]).optional().describe('Chat to open first (title, index, URL, or id).'),
         download: z.boolean().optional().describe('Download the media to disk (default false).'),
-        dir: z.string().optional().describe('Directory for downloads (default: ./downloads next to the server).'),
+        dir: z.string().optional().describe('Directory for downloads (default: downloads beside the Chrome profile dir).'),
       },
     },
     wrap(async ({ chat, download, dir }) => driver.chatMedia(chat, { download: !!download, dir })),
