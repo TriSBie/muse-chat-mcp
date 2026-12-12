@@ -26,9 +26,10 @@
  */
 import http from 'node:http'
 import fs from 'node:fs'
-import { createHash, timingSafeEqual } from 'node:crypto'
+import path from 'node:path'
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
-import { driver, redactError } from './muse-driver.mjs'
+import { driver, redactError, resolveProfileDir } from './muse-driver.mjs'
 
 const { version: VERSION } = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
 
@@ -41,6 +42,33 @@ const MODEL_IDS = (process.env.MUSE_SHIM_MODELS || 'muse-spark-1.3,muse-spark-1.
   .filter(Boolean)
 
 const log = (...a) => console.error('[muse-shim]', ...a)
+
+// Token resolution for the HTTP shim, shared by server and CLI:
+//   1. MUSE_SHIM_TOKEN env (explicit)
+//   2. MUSE_SHIM_TOKEN_FILE: explicit path, or "auto" -> shim-token beside
+//      the Chrome profile dir. Read if present, generated (32 random bytes,
+//      hex) and persisted if missing — one secret for MCP+provider+CLI.
+//   3. '' (callers fail closed / stay MCP-only)
+export function resolveShimToken(env = process.env) {
+  if (env.MUSE_SHIM_TOKEN) return env.MUSE_SHIM_TOKEN
+  const spec = (env.MUSE_SHIM_TOKEN_FILE || '').trim()
+  if (!spec) return ''
+  const file = spec === 'auto'
+    ? path.join(path.dirname(resolveProfileDir({ env })), 'shim-token')
+    : path.resolve(spec)
+  try {
+    const existing = fs.readFileSync(file, 'utf8').trim()
+    if (existing) return existing
+  } catch { /* generate below */ }
+  const token = randomBytes(32).toString('hex')
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, token + '\n', { mode: 0o600 })
+  } catch (err) {
+    log('WARNING: could not persist shim token file:', redactError(err))
+  }
+  return token
+}
 const rid = () => `chatcmpl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
 const now = () => Math.floor(Date.now() / 1000)
 const approxTokens = (s) => Math.max(1, Math.ceil((s || '').length / 4))
@@ -336,7 +364,7 @@ const allowedHostHeader = (host) => typeof host === 'string' && /^(?:127\.0\.0\.
 
 export function startShim({ port = PORT, host = HOST, env = process.env } = {}) {
   const insecure = env.MUSE_SHIM_ALLOW_INSECURE === '1'
-  const token = env.MUSE_SHIM_TOKEN || ''
+  const token = resolveShimToken(env)
   if ((!/^[\x21-\x7e]{32,1024}$/.test(token)) && !insecure) {
     throw new Error('Shim requires MUSE_SHIM_TOKEN (32–1024 printable non-space characters). Generate one with node -e "console.log(require(\'crypto\').randomBytes(32).toString(\'hex\'))"; or use MUSE_SHIM_PORT=0 for MCP-only. MUSE_SHIM_ALLOW_INSECURE=1 is for local tests/dev only.')
   }

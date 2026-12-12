@@ -77,6 +77,18 @@ npm install
 dependencies. It does **not** download a browser; an installed Chrome/Edge is
 required. Contributors/CI should use `npm ci` with the lockfile.
 
+Setup helpers (from a clone or a global install):
+
+```bash
+node muse-server.mjs --print-config            # print a ready OpenCode config snippet
+node muse-server.mjs --write-config=./opencode.json  # write it only if the file does not exist
+node muse-server.mjs --doctor                  # PASS/WARN/FAIL checks (Node, Chrome, profile, token, port)
+```
+
+Recommended: create a dedicated side chat in the Muse UI (e.g. “OpenCode
+bridge”), then set `MUSE_DEFAULT_CHAT` to its title or thread URL so bridge
+traffic does not pollute your main chat.
+
 ## First run (log in once)
 
 ```bash
@@ -433,6 +445,8 @@ See [SECURITY.md](SECURITY.md) for private reporting.
 | `MUSE_SHIM_PORT` | `8787` | shim port (`0` disables the shim) |
 | `MUSE_SHIM_HOST` | `127.0.0.1` | shim bind host |
 | `MUSE_SHIM_TOKEN` | – | required 32–1024 printable non-space character Bearer secret for HTTP |
+| `MUSE_SHIM_TOKEN_FILE` | – | token file path, or `auto` (`shim-token` beside the profile dir; generated on first shim start, read by server + CLI) |
+| `MUSE_DEFAULT_CHAT` | – | default Muse thread (title, thread URL or id) for chats without an explicit target — recommended: a dedicated side chat instead of main |
 | `MUSE_SHIM_ALLOW_INSECURE=1` | off | explicit dev-only auth bypass / remote-bind escape hatch, logs WARNING |
 | `MUSE_SHIM_ORIGINS` | none | comma-separated exact browser origins (no trailing slash); CLI without Origin unaffected |
 | `MUSE_ALLOW_PROMPT_TOOLS=1` | off | opt-in experimental decision-only prompt tool schemas |

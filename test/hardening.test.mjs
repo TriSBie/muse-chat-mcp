@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process'
 import { Readable } from 'node:stream'
 import test from 'node:test'
 import { driver, MuseDriver, SELECTORS, parseUsage, redactError, resolveProfileDir, _museCapSync } from '../muse-driver.mjs'
-import { startShim } from '../muse-openai-shim.mjs'
+import { startShim, resolveShimToken } from '../muse-openai-shim.mjs'
 
 test('readLast strips only a standalone usage suffix', async (t) => {
   let text = ''
@@ -821,6 +821,36 @@ test('_waitBaseline waits for the rendered count to hold steady (cold-load guard
   const empty = new MuseDriver()
   t.mock.method(empty, '_capSync', async () => ({ count: 0 }))
   assert.equal(await empty._waitBaseline(page, stats(), { allowZero: true }), 0)
+})
+
+test('resolveShimToken: env wins, file generates once and persists', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'muse-token-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  assert.equal(resolveShimToken({ MUSE_SHIM_TOKEN: 'env-token-value-0123456789012' }), 'env-token-value-0123456789012')
+  assert.equal(resolveShimToken({}), '')
+  const file = path.join(dir, 'shim-token')
+  const first = resolveShimToken({ MUSE_SHIM_TOKEN_FILE: file })
+  assert.equal(first.length, 64)
+  assert.equal(resolveShimToken({ MUSE_SHIM_TOKEN_FILE: file }), first)
+  const autoDir = path.join(dir, 'profile')
+  const auto = resolveShimToken({ MUSE_SHIM_TOKEN_FILE: 'auto', MUSE_PROFILE_DIR: autoDir })
+  assert.equal(auto.length, 64)
+  assert.equal(fs.readFileSync(path.join(dir, 'shim-token'), 'utf8').trim(), auto)
+})
+
+test('MUSE_DEFAULT_CHAT fills target only when none explicit and not newThread', async (t) => {
+  const local = new MuseDriver()
+  const prev = process.env.MUSE_DEFAULT_CHAT
+  process.env.MUSE_DEFAULT_CHAT = 'OpenCode bridge'
+  t.after(() => { if (prev === undefined) delete process.env.MUSE_DEFAULT_CHAT; else process.env.MUSE_DEFAULT_CHAT = prev })
+  let seen
+  t.mock.method(local, '_executeChat', async (_prompt, opts) => { seen = opts; return { reply: 'x' } })
+  await local.chat('hi')
+  assert.equal(seen.chat, 'OpenCode bridge')
+  await local.chat('hi', { chat: 'explicit' })
+  assert.equal(seen.chat, 'explicit')
+  await local.chat('hi', { newThread: true })
+  assert.equal(seen.chat, undefined)
 })
 
 test('second shim on same port degrades without crashing the process', async (t) => {

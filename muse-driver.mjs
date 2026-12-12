@@ -907,7 +907,17 @@ export class MuseDriver {
       chat: opts.newThread ? null : opts.chat ?? null, model: opts.model ?? null, files })).digest('hex')
   }
 
+  // Effective target chat: explicit per-call target wins, then newThread,
+  // then the operator-configured default (MUSE_DEFAULT_CHAT: title, thread
+  // URL or id). Read from env at call time so tests/rotation can vary it.
+  _effectiveOpts(opts) {
+    const def = (process.env.MUSE_DEFAULT_CHAT || '').trim()
+    if (!def || opts.newThread || (opts.chat !== undefined && opts.chat !== null && opts.chat !== '')) return opts
+    return { ...opts, chat: def }
+  }
+
   async _chatOperation(prompt, opts) {
+    opts = this._effectiveOpts(opts)
     const key = opts.operationId
     if (key === undefined) return this._executeChat(prompt, opts)
     if (typeof key !== 'string' || !key.trim() || key.length > 256) {

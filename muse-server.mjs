@@ -22,10 +22,14 @@
  *   MUSE_CHANNEL       chrome | msedge   (default chrome)
  * ------------------------------------------------------------------
  */
+import fs from 'node:fs'
+import net from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
-import { driver, redactError } from './muse-driver.mjs'
+import { driver, redactError, resolveProfileDir } from './muse-driver.mjs'
 import { startShim } from './muse-openai-shim.mjs'
 
 const log = (...a) => console.error('[muse-mcp]', ...a)
@@ -66,7 +70,7 @@ function mcpChatOut(r) {
 export function buildServer() {
   const server = new McpServer({
     name: 'muse',
-    version: '0.2.1',
+    version: '0.2.2',
     instructions: [
       'Muse web bridge: one shared browser, actions are serialized — do not parallelize.',
       'Call muse_status first; if loggedIn=false, muse_login opens a headed Chrome window for the user to sign in.',
@@ -222,8 +226,134 @@ export function buildServer() {
   return server
 }
 
+function buildConfigSnippet() {
+  const defChat = (process.env.MUSE_DEFAULT_CHAT || '').trim()
+  const env = { MUSE_SHIM_PORT: '0' }
+  if (defChat) env.MUSE_DEFAULT_CHAT = defChat
+  return JSON.stringify({
+    $schema: 'https://opencode.ai/config.json',
+    mcp: {
+      servers: {
+        muse: {
+          type: 'local',
+          protocol: 'legacy',
+          codemode: true,
+          command: ['npx', '-y', '-p', 'muse-chat-mcp', 'muse-mcp'],
+          environment: env,
+          timeout: { startup: 30000, catalog: 30000, execution: 1800000 },
+        },
+      },
+    },
+    permissions: [
+      { action: 'muse_*', resource: '*', effect: 'ask' },
+      { action: 'muse_muse_status', resource: '*', effect: 'allow' },
+      { action: 'muse_muse_read_last', resource: '*', effect: 'allow' },
+      { action: 'muse_muse_dump_dom', resource: '*', effect: 'deny' },
+    ],
+  }, null, 2)
+}
+
+async function doctor() {
+  const lines = []
+  let fails = 0
+  const pass = (name, detail) => lines.push(`[PASS] ${name}${detail ? `: ${detail}` : ''}`)
+  const warn = (name, detail) => lines.push(`[WARN] ${name}${detail ? `: ${detail}` : ''}`)
+  const fail = (name, detail) => { fails++; lines.push(`[FAIL] ${name}${detail ? `: ${detail}` : ''}`) }
+
+  const nodeMajor = Number(process.versions.node.split('.')[0])
+  if (nodeMajor >= 18) pass('Node version', process.versions.node)
+  else fail('Node version', `${process.versions.node} — need >= 18`)
+
+  const profileDir = resolveProfileDir()
+  if (fs.existsSync(profileDir)) pass('Chrome profile dir', profileDir)
+  else {
+    try { fs.mkdirSync(path.dirname(profileDir), { recursive: true }); fs.accessSync(path.dirname(profileDir), fs.constants.W_OK); warn('Chrome profile dir', `${profileDir} (not created yet; will be created at first login)`) }
+    catch { fail('Chrome profile dir', `${profileDir} (parent not writable)`) }
+  }
+
+  // Browser launchability (headless probe, does not touch the real profile).
+  if (process.env.MUSE_CDP) {
+    warn('Browser channel', 'MUSE_CDP set — attach mode, launch probe skipped')
+  } else {
+    try {
+      const { chromium } = await import('playwright-core')
+      const b = await chromium.launch({ channel: process.env.MUSE_CHANNEL || 'chrome', headless: true, timeout: 20000 })
+      await b.close()
+      pass('Browser launch', `${process.env.MUSE_CHANNEL || 'chrome'} headless probe ok`)
+    } catch (e) {
+      fail('Browser launch', redactError(e))
+    }
+  }
+
+  if (process.env.MUSE_HEADLESS === '1') {
+    try {
+      const st = await driver.status()
+      if (st.loggedIn) pass('Muse login', 'logged in (from profile)')
+      else warn('Muse login', 'not logged in — run muse_login headed once')
+    } catch (e) {
+      warn('Muse login', `check skipped: ${redactError(e)} (profile may be locked by a running instance)`)
+    }
+  } else {
+    warn('Muse login', 'skipped in headed mode — use muse_status/muse_login inside OpenCode (a closed browser reports loggedIn=false even with a saved session)')
+  }
+
+  const shimPort = process.env.MUSE_SHIM_PORT === undefined ? 8787 : Number(process.env.MUSE_SHIM_PORT)
+  const hasEnvToken = !!process.env.MUSE_SHIM_TOKEN
+  const tokenFileSpec = (process.env.MUSE_SHIM_TOKEN_FILE || '').trim()
+  if (shimPort === 0) pass('Shim token', 'shim disabled (MCP-only), no token needed')
+  else if (hasEnvToken) pass('Shim token', 'present via MUSE_SHIM_TOKEN')
+  else if (tokenFileSpec) {
+    const file = tokenFileSpec === 'auto' ? path.join(path.dirname(profileDir), 'shim-token') : path.resolve(tokenFileSpec)
+    if (fs.existsSync(file)) pass('Shim token', `present via token file ${file}`)
+    else warn('Shim token', `token file ${file} will be generated at first shim start`)
+  } else fail('Shim token', 'missing — set MUSE_SHIM_TOKEN or MUSE_SHIM_TOKEN_FILE=auto before using the provider/CLI')
+
+  if (process.env.MUSE_DEFAULT_CHAT) pass('Default Muse chat', 'configured')
+  else warn('Default Muse chat', 'unset — chat goes to the main thread; set MUSE_DEFAULT_CHAT to a dedicated side chat title/URL')
+
+  if (shimPort > 0) {
+    const portState = await new Promise((resolve) => {
+      const sock = net.connect({ host: '127.0.0.1', port: shimPort, timeout: 400 })
+      sock.once('connect', () => { sock.destroy(); resolve('in-use') })
+      sock.once('timeout', () => { sock.destroy(); resolve('unknown') })
+      sock.once('error', () => resolve('free'))
+    })
+    if (portState === 'free') pass('Shim port', `${shimPort} free`)
+    else if (portState === 'in-use') pass('Shim port', `${shimPort} already serving (existing shim)`)
+    else warn('Shim port', `${shimPort} state unknown (timeout)`)
+  }
+
+  console.log(lines.join('\n'))
+  console.log(`doctor: ${fails === 0 ? 'no failures' : `${fails} failure(s)`}`)
+  process.exitCode = fails ? 1 : 0
+}
+
 async function main() {
   const args = process.argv.slice(2)
+
+  if (args.includes('--doctor')) {
+    await doctor()
+    return
+  }
+
+  if (args.includes('--print-config')) {
+    console.log(buildConfigSnippet())
+    return
+  }
+
+  const writeArg = args.find((a) => a.startsWith('--write-config='))
+  if (writeArg) {
+    const target = path.resolve(writeArg.slice('--write-config='.length))
+    if (fs.existsSync(target)) {
+      console.error(`Refusing to overwrite existing file: ${target}\nMerge this snippet manually:\n${buildConfigSnippet()}`)
+      process.exitCode = 2
+      return
+    }
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    fs.writeFileSync(target, buildConfigSnippet() + '\n')
+    console.log(`Wrote OpenCode config snippet to ${target}`)
+    return
+  }
 
   if (args.includes('--self-test')) {
     await driver.launch()

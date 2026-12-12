@@ -24,6 +24,7 @@ import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { resolveShimToken } from './muse-openai-shim.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const SERVER = path.join(__dirname, 'muse-server.mjs')
@@ -72,7 +73,15 @@ function printHelp() {
 
 const BASE = (opt.base || process.env.MUSE_SHIM_URL || 'http://127.0.0.1:8787/v1').replace(/\/$/, '')
 const ORIGIN = BASE.replace(/\/v1$/, '')
-const authHeaders = () => process.env.MUSE_SHIM_TOKEN ? { authorization: `Bearer ${process.env.MUSE_SHIM_TOKEN}` } : {}
+let _shimToken = null
+const shimToken = () => {
+  if (_shimToken === null) {
+    _shimToken = resolveShimToken()
+    if (_shimToken) process.env.MUSE_SHIM_TOKEN = _shimToken // propagate to the autostarted child
+  }
+  return _shimToken
+}
+const authHeaders = () => shimToken() ? { authorization: `Bearer ${shimToken()}` } : {}
 
 async function readStdin() {
   if (process.stdin.isTTY) return ''
@@ -100,7 +109,7 @@ async function healthy() {
 
 let child = null
 async function ensureShim() {
-  if (!process.env.MUSE_SHIM_TOKEN && process.env.MUSE_SHIM_ALLOW_INSECURE !== '1') throw new Error('Set MUSE_SHIM_TOKEN (32+ printable non-space characters) before using the CLI; see README. No request was sent.')
+  if (!shimToken() && process.env.MUSE_SHIM_ALLOW_INSECURE !== '1') throw new Error('Set MUSE_SHIM_TOKEN (32+ printable non-space characters), or MUSE_SHIM_TOKEN_FILE=auto for a generated token file, before using the CLI; see README. No request was sent.')
   if (await healthy()) return
   if (process.env.MUSE_CLI_AUTOSTART === '0') {
     throw new Error(`No shim at ${BASE}. Start it: node muse-server.mjs --serve-only`)

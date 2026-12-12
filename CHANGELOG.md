@@ -4,6 +4,24 @@ All notable changes to this fork are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow SemVer-like
 0.x milestones (breaking changes may occur in minor bumps while pre-1.0).
 
+## [0.2.2] — 2026-12-12
+
+### Added
+- `MUSE_DEFAULT_CHAT`: route chats without an explicit target to a
+  dedicated Muse thread (title, thread URL or id) instead of the main
+  chat. Explicit per-call targets and `new_thread` still win.
+- `MUSE_SHIM_TOKEN_FILE` (`auto` = `shim-token` beside the profile dir):
+  one generated token file shared by MCP server, CLI and provider setup.
+- `muse-mcp --doctor`: PASS/WARN/FAIL setup diagnostics (Node, browser
+  launch, profile, login, token, port, default chat) with no secrets printed.
+- `muse-mcp --print-config` / `--write-config=<path>`: print or safely
+  create an OpenCode config snippet (refuses to overwrite existing files).
+
+### Fixed
+- Cold-load baseline: transcript must finish rendering before the
+  assistant-count baseline is taken, so a previous reply can no longer be
+  mistaken for the new one after a fresh browser start.
+
 ## [0.2.1] — 2026-12-12
 
 ### Added

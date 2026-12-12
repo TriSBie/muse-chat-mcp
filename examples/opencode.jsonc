@@ -18,6 +18,9 @@
           "MUSE_SHIM_PORT": "0"
           // Optional: "MUSE_TOOLSET": "core" registers only status/chat/read_last.
           // Optional: "MUSE_DEBUG_TIMINGS": "1" keeps timings/pollStats in tool results.
+          // Optional: "MUSE_DEFAULT_CHAT": "<side-chat title or thread URL>"
+          //   routes default chats away from your main Muse thread.
+          // Optional (provider/CLI): "MUSE_SHIM_TOKEN_FILE": "auto"
         },
         // Catalog is startup tool listing; execution must outlast the longest
         // tool timeouts (muse_login 900s, muse_chat 1800s) or OpenCode cuts calls early.
