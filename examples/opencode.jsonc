@@ -10,19 +10,32 @@
         "command": ["node", "/absolute/path/to/Muse-Chat-MCP/muse-server.mjs"],
         // The installed MCP SDK uses the classic initialize handshake.
         "protocol": "legacy",
+        // Code Mode keeps the 11 tool schemas out of every request's tool list.
+        // Set false only for a Muse-dedicated session that wants native tool
+        // calls + per-tool permissions (costs ~1.2k tokens/request in schemas).
+        "codemode": true,
         "environment": {
           "MUSE_SHIM_PORT": "0"
+          // Optional: "MUSE_TOOLSET": "core" registers only status/chat/read_last.
+          // Optional: "MUSE_DEBUG_TIMINGS": "1" keeps timings/pollStats in tool results.
         },
-        // Catalog is startup tool listing; execution includes browser/login wait.
-        "timeout": { "catalog": 30000, "execution": 600000 }
+        // Catalog is startup tool listing; execution must outlast the longest
+        // tool timeouts (muse_login 900s, muse_chat 1800s) or OpenCode cuts calls early.
+        "timeout": { "startup": 30000, "catalog": 30000, "execution": 1800000 }
       }
     }
   },
 
   // OpenCode normalizes tool names to <server>_<tool>, e.g. muse_muse_chat.
-  // Ask even for reads: transcripts, media and DOM can contain private account data.
+  // Broad rule first, specific exceptions after (last match wins). NOTE:
+  // under Code Mode the permission unit may be `execute` — verify in your
+  // OpenCode version that per-tool rules bite; if not, use "codemode": false
+  // above for the session/agent that needs per-tool gating.
   "permissions": [
-    { "action": "muse_*", "resource": "*", "effect": "ask" }
+    { "action": "muse_*", "resource": "*", "effect": "ask" },
+    { "action": "muse_muse_status", "resource": "*", "effect": "allow" },
+    { "action": "muse_muse_read_last", "resource": "*", "effect": "allow" },
+    { "action": "muse_muse_dump_dom", "resource": "*", "effect": "deny" }
   ]
 
   // OPTIONAL: MCP + provider in the SAME process/browser. Do not run a second

@@ -428,6 +428,8 @@ See [SECURITY.md](SECURITY.md) for private reporting.
 | `MUSE_SHIM_MODELS` | `muse-spark-1.3,muse-spark-1.3-contributor,muse` | advertised model ids |
 | `MUSE_SHIM_URL` | `http://127.0.0.1:8787/v1` | shim base url used by the CLI |
 | `MUSE_CLI_AUTOSTART=0` | off | disable the CLI auto-starting a shim |
+| `MUSE_TOOLSET=core` | `full` | `core` registers only `muse_status`/`muse_chat`/`muse_read_last` (smaller MCP surface) |
+| `MUSE_DEBUG_TIMINGS=1` | off | keep `timings`/`pollStats` diagnostics in MCP chat results (stripped by default) |
 
 ---
 

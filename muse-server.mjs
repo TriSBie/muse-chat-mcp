@@ -39,20 +39,48 @@ const wrap = (fn) => async (args) => {
   }
 }
 
-export function buildServer() {
-  const server = new McpServer({ name: 'muse', version: '0.1.0' })
+const TOOLSET = (process.env.MUSE_TOOLSET || 'full').toLowerCase()
+const CORE_TOOLS = new Set(['muse_status', 'muse_chat', 'muse_read_last'])
+const DEBUG_TIMINGS = process.env.MUSE_DEBUG_TIMINGS === '1'
 
-  server.registerTool(
+// MCP-facing chat results must not pay for the reply twice: driver returns
+// both `reply` and `messages[]` (the shim reads only `reply`), and carries
+// timings/pollStats diagnostics the model does not need by default.
+function mcpChatOut(r) {
+  if (!r || typeof r !== 'object') return r
+  const { messages: _messages, timings, pollStats, ...rest } = r
+  return DEBUG_TIMINGS ? { ...rest, timings, pollStats } : rest
+}
+
+export function buildServer() {
+  const server = new McpServer({
+    name: 'muse',
+    version: '0.1.0',
+    instructions: [
+      'Muse web bridge: one shared browser, actions are serialized — do not parallelize.',
+      'Call muse_status first; if loggedIn=false, muse_login opens a headed Chrome window for the user to sign in.',
+      'muse_chat sends exactly once per operation_id; retry only with the same operation_id on transport errors.',
+      'needsApproval in a result means Muse is waiting for human approval in its own UI — the task is NOT done and nothing was auto-approved.',
+    ].join('\n'),
+  })
+  const reg = (name, config, handler) => {
+    if (TOOLSET === 'core' && !CORE_TOOLS.has(name)) return
+    server.registerTool(name, config, handler)
+  }
+
+  reg(
     'muse_status',
     {
       title: 'Muse status',
       description: 'Report whether the Muse browser is running, whether you are logged in to muse.ai, and whether the chat composer is ready.',
       inputSchema: {},
+      annotations: { readOnlyHint: true },
     },
-    wrap(async () => driver.status()),
+    // Keep identity/path fields out of model context (HTTP /health is slim too).
+    wrap(async () => { const { viewerId: _v, profileDir: _p, ...rest } = await driver.status(); return rest }),
   )
 
-  server.registerTool(
+  reg(
     'muse_login',
     {
       title: 'Muse login',
@@ -64,7 +92,7 @@ export function buildServer() {
     wrap(async ({ timeout_sec }) => driver.login((timeout_sec || 300) * 1000)),
   )
 
-  server.registerTool(
+  reg(
     'muse_new_chat',
     {
       title: 'Muse new chat',
@@ -74,7 +102,7 @@ export function buildServer() {
     wrap(async () => driver.newChat()),
   )
 
-  server.registerTool(
+  reg(
     'muse_chat',
     {
       title: 'Chat with Muse',
@@ -83,27 +111,28 @@ export function buildServer() {
         prompt: z.string().optional().describe('The message to send. May be empty when attaching files.'),
         timeout_sec: z.number().int().positive().max(1800).optional().describe('Max seconds to wait for the reply (default 240).'),
         new_thread: z.boolean().optional().describe('Start a new thread before sending (default false = continue current thread).'),
-        files: z.array(z.string()).optional().describe('Absolute paths or URLs of images/videos/files to attach to the message.'),
+        files: z.array(z.string()).max(20).optional().describe('Absolute paths or URLs of images/videos/files to attach to the message (max 20).'),
         chat: z.union([z.string(), z.number()]).optional().describe('Target chat by title, index, thread URL, or thread id (default: main chat).'),
         operation_id: z.string().min(1).max(256).optional().describe('Retry identifier: same id + request joins/replays for 5 minutes; changed request conflicts. No deduplication without it.'),
       },
     },
     wrap(async ({ prompt, timeout_sec, new_thread, files, chat, operation_id }) =>
-      driver.chat(prompt || '', { timeoutMs: (timeout_sec || 240) * 1000, newThread: !!new_thread, files, chat, operationId: operation_id }),
+      mcpChatOut(await driver.chat(prompt || '', { timeoutMs: (timeout_sec || 240) * 1000, newThread: !!new_thread, files, chat, operationId: operation_id })),
     ),
   )
 
-  server.registerTool(
+  reg(
     'muse_read_last',
     {
       title: 'Read last Muse reply',
       description: 'Return the most recent assistant message from the current thread without sending anything.',
       inputSchema: {},
+      annotations: { readOnlyHint: true },
     },
-    wrap(async () => driver.readLast()),
+    wrap(async () => mcpChatOut(await driver.readLast())),
   )
 
-  server.registerTool(
+  reg(
     'muse_chats',
     {
       title: 'List Muse chats',
@@ -111,11 +140,12 @@ export function buildServer() {
       inputSchema: {
         query: z.string().optional().describe('Optional case-insensitive title filter.'),
       },
+      annotations: { readOnlyHint: true },
     },
     wrap(async ({ query }) => driver.listChats(query)),
   )
 
-  server.registerTool(
+  reg(
     'muse_open_chat',
     {
       title: 'Open Muse chat',
@@ -127,20 +157,21 @@ export function buildServer() {
     wrap(async ({ target }) => driver.openChat(target)),
   )
 
-  server.registerTool(
+  reg(
     'muse_read_chat',
     {
       title: 'Read Muse chat',
       description: 'Return the messages of a chat (all roles) without sending anything. Optionally open a chat first.',
       inputSchema: {
         chat: z.union([z.string(), z.number()]).optional().describe('Optional chat to open first (title, index, URL, or id).'),
-        max: z.number().int().positive().max(500).optional().describe('Max messages to return from the end (default 100).'),
+        max: z.number().int().positive().max(500).optional().describe('Max messages to return from the end (default 20; total text is also budgeted to ~12000 chars, newest first).'),
       },
+      annotations: { readOnlyHint: true },
     },
-    wrap(async ({ chat, max }) => driver.readChat(max || 100, { chat })),
+    wrap(async ({ chat, max }) => driver.readChat(max || 20, { chat })),
   )
 
-  server.registerTool(
+  reg(
     'muse_media',
     {
       title: 'Muse chat media',
@@ -154,19 +185,20 @@ export function buildServer() {
     wrap(async ({ chat, download, dir }) => driver.chatMedia(chat, { download: !!download, dir })),
   )
 
-  server.registerTool(
+  reg(
     'muse_dump_dom',
     {
       title: 'Dump Muse DOM',
       description: 'Diagnostics: element counts and transcript HTML. Use if selectors stop matching after a Muse update.',
       inputSchema: {
-        max_chars: z.number().int().positive().max(200000).optional().describe('Truncate HTML to this many characters (default 20000).'),
+        max_chars: z.number().int().positive().max(200000).optional().describe('Truncate HTML to this many characters (default 4000).'),
       },
+      annotations: { readOnlyHint: true },
     },
-    wrap(async ({ max_chars }) => driver.dumpDom(max_chars || 20000)),
+    wrap(async ({ max_chars }) => driver.dumpDom(max_chars || 4000)),
   )
 
-  server.registerTool(
+  reg(
     'muse_close',
     {
       title: 'Close Muse browser',
@@ -185,7 +217,7 @@ async function main() {
   if (args.includes('--self-test')) {
     await driver.launch()
     const st = await driver.status()
-    log('self-test status:', JSON.stringify(st))
+    log('self-test status:', JSON.stringify({ browserRunning: st.browserRunning, loggedIn: st.loggedIn, composerReady: st.composerReady, headless: st.headless }))
     await driver.close()
     process.exit(0)
   }

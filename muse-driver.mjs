@@ -558,17 +558,36 @@ export class MuseDriver {
     const before = await p.locator(SELECTORS.assistant).count()
 
     // Focus + fill the composer. insertText is O(1) for big prompts;
-    // fall back to per-key typing if the editor ignores it.
+    // fall back to per-key typing if the editor ignores it. When the page
+    // supports waitForFunction, wait for the editor content to actually
+    // match (normalized) instead of the old blind 120ms+150ms sleeps.
     const editor = p.locator(SELECTORS.editor).first()
     await editor.click()
     await p.keyboard.press('Control+A').catch(() => {})
     await p.keyboard.press('Delete').catch(() => {})
     try { if (prompt) await p.keyboard.insertText(prompt) } catch { /* fall back below */ }
-    await sleep(120)
-    if (prompt && !(await this.composerText()).trim()) {
-      await p.keyboard.type(prompt, { delay: 1 })
+    if (prompt) {
+      let filled = false
+      if (typeof p.waitForFunction === 'function') {
+        try {
+          await p.waitForFunction(({ sel, expected }) => {
+            const ed = document.querySelector(sel)
+            if (!ed) return false
+            const v = typeof ed.value === 'string' ? ed.value : (ed.innerText || ed.textContent || '')
+            const norm = (s) => String(s).replace(/\s+/g, ' ').trim()
+            return norm(v) === norm(expected)
+          }, { sel: SELECTORS.editor, expected: prompt }, { timeout: 900 })
+          filled = true
+        } catch { /* fall back to legacy typing below */ }
+      }
+      if (!filled) {
+        await sleep(120)
+        if (!(await this.composerText()).trim()) {
+          await p.keyboard.type(prompt, { delay: 1 })
+        }
+        await sleep(150)
+      }
     }
-    await sleep(150)
     mark('prompt_ready')
 
     // This callback runs INSIDE the same queue entry as target resolution and
@@ -581,11 +600,12 @@ export class MuseDriver {
     await p.keyboard.press('Enter')
 
     // Confirm the message actually left the composer (never resend on doubt).
+    // Check first, then nap briefly between retries.
     let sent = false
     for (let i = 0; i < 10; i++) {
-      await sleep(300)
       const tick = await this._composerTick(p, pollStats)
       if (!tick.text.trim() || tick.stop > 0) { sent = true; break }
+      if (i < 9) await sleep(100)
     }
     mark('send_confirmed')
     if (!sent) {
@@ -617,6 +637,7 @@ export class MuseDriver {
         if (txt !== lastText) {
           lastText = txt
           stableSince = Date.now()
+          timings.last_change = Math.round(performance.now() - T0)
         }
         const idle = Date.now() - stableSince
         // Commit only stable + monotonic growth (never a re-written draft).
@@ -625,7 +646,10 @@ export class MuseDriver {
           if (timings.first_delta === undefined) mark('first_delta')
           try { onDelta(committed) } catch { /* ignore */ }
         }
-        if (stop === 0 && ((started && idle > 1200) || (!started && idle > 2500))) { mark('settled'); break }
+        // Settle fast only on strong evidence the stream finished: we saw
+        // streaming start (Stop button) and it is now gone, with a new
+        // assistant bubble present. Without ever seeing Stop, stay patient.
+        if (stop === 0 && ((started && idle >= 300) || (!started && idle > 2500))) { mark('settled'); break }
       }
       if (snap.error) {
         this.lastError = redactError(snap.error)
@@ -832,18 +856,21 @@ export class MuseDriver {
     return { ok: true, url: p.url() }
   }
 
-  /** Read messages of the currently open chat. */
-  async readChat(max = 100, { chat } = {}) {
+  /** Read messages of the currently open chat (bounded: count + char budget). */
+  async readChat(max = 20, { chat } = {}) {
     return this._serial(async () => {
       if (chat !== undefined && chat !== null && chat !== '') await this._openChat(chat)
       return this._readChat(max)
     })
   }
 
-  async _readChat(max = 100) {
+  async _readChat(max = 20, budgetChars = 12000, perMessageChars = 2000) {
     const p = await this.requirePage()
-    const all = await p.locator(SELECTORS.message).evaluateAll((els) =>
-      els
+    // Select + truncate INSIDE the page so a long transcript never floods the
+    // MCP host's context: keep the newest `max` messages fitting the total
+    // budget, each capped per-message. `count` still reports the full total.
+    const selected = await p.locator(SELECTORS.message).evaluateAll((els, { max, budgetChars, perMessageChars }) => {
+      const mapped = els
         .map((el) => {
           const text = (el.innerText || '').replace(/^(You:|User message:|Assistant message:)\s*/i, '').trim()
           const media = [...new Set(
@@ -853,9 +880,21 @@ export class MuseDriver {
           )]
           return { role: el.getAttribute('data-message-role') || '', text, ...(media.length ? { media } : {}) }
         })
-        .filter((m) => m.text || (m.media && m.media.length)),
-    )
-    return { messages: all.slice(-max), count: all.length, threadUrl: p.url() }
+        .filter((m) => m.text || (m.media && m.media.length))
+      const picked = []
+      let used = 0
+      for (let i = mapped.length - 1; i >= 0 && picked.length < max; i--) {
+        let m = mapped[i]
+        if (m.text.length > perMessageChars) m = { ...m, text: m.text.slice(0, perMessageChars), truncated: true }
+        const cost = m.text.length
+        if (picked.length > 0 && used + cost > budgetChars) break
+        picked.push(m)
+        used += cost
+      }
+      picked.reverse()
+      return { messages: picked, count: mapped.length, truncated: picked.length < mapped.length }
+    }, { max, budgetChars, perMessageChars })
+    return { messages: selected.messages, count: selected.count, truncated: selected.truncated, threadUrl: p.url() }
   }
 
   /** Extract media links (images/videos/attachments) from a chat's messages, optionally downloading. */
@@ -939,14 +978,15 @@ export class MuseDriver {
   }
 
   /** Diagnostic: dump transcript HTML so selectors can be re-verified. */
-  async dumpDom(maxChars = 20000) {
+  async dumpDom(maxChars = 4000) {
     return this._serial(() => this._dumpDom(maxChars))
   }
 
-  async _dumpDom(maxChars = 20000) {
+  async _dumpDom(maxChars = 4000) {
     const p = await this.requirePage()
     await this.gotoApp()
-    const info = await p.evaluate((sels) => {
+    // Slice in the page: never pull the whole transcript HTML across CDP.
+    return p.evaluate(({ sels, maxChars: limit }) => {
       const pick = (s) => document.querySelector(s)
       const log = pick('[role="log"]')
       const first = pick('[data-message-item]')
@@ -961,10 +1001,9 @@ export class MuseDriver {
           editor: document.querySelectorAll(sels.editor).length,
         },
         hasApproval: !!document.querySelector(sels.approvalStack),
-        html: container.outerHTML,
+        html: (container.outerHTML || '').slice(0, limit),
       }
-    }, SELECTORS)
-    return { ...info, html: (info.html || '').slice(0, maxChars) }
+    }, { sels: SELECTORS, maxChars })
   }
 
   async close() {

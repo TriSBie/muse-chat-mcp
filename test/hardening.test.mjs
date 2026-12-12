@@ -671,9 +671,53 @@ test('evaluate tick uses observer snapshot, returns timings/pollStats and cleans
   }
   const order = ['composer_ready', 'prompt_ready', 'dispatched', 'send_confirmed', 'first_assistant_seen', 'first_delta', 'settled']
   for (let i = 1; i < order.length; i++) assert.ok(result.timings[order[i]] >= result.timings[order[i - 1]], order[i])
+  assert.ok(result.timings.last_change >= result.timings.dispatched && result.timings.last_change <= result.timings.settled)
   assert.ok(result.pollStats.evaluateCalls >= 2, JSON.stringify(result.pollStats))
   assert.ok(result.pollStats.observerTicks >= 1, JSON.stringify(result.pollStats))
   assert.equal(observer.disconnected, true)
   assert.equal(win.__museCap, undefined)
   assert.equal(win.__museCapObs, undefined)
+})
+
+test('readChat enforces count + total-char budget inside the page', async (t) => {
+  const els = Array.from({ length: 10 }, () => ({
+    innerText: 'x'.repeat(1500),
+    getAttribute: () => 'assistant',
+    querySelectorAll: () => [],
+  }))
+  const page = {
+    url: () => 'https://muse.ai/',
+    locator: (selector) => selector === SELECTORS.message
+      ? { evaluateAll: async (fn, arg) => fn(els, arg) }
+      : { count: async () => 0 },
+  }
+  t.mock.method(driver, 'requirePage', async () => page)
+  const result = await driver.readChat()
+  assert.equal(result.count, 10)
+  assert.equal(result.messages.length, 8) // 8 x 1500 chars = 12000 budget; newest kept
+  assert.equal(result.truncated, true)
+  assert.ok(result.messages.reduce((n, m) => n + m.text.length, 0) <= 12000)
+
+  const longPage = {
+    url: () => 'https://muse.ai/',
+    locator: () => ({
+      evaluateAll: async (fn, arg) => fn([{ innerText: 'y'.repeat(5000), getAttribute: () => 'user', querySelectorAll: () => [] }], arg),
+    }),
+  }
+  t.mock.method(driver, 'requirePage', async () => longPage)
+  const long = await driver.readChat()
+  assert.equal(long.messages.length, 1)
+  assert.equal(long.messages[0].text.length, 2000)
+  assert.equal(long.messages[0].truncated, true)
+})
+
+test('second shim on same port degrades without crashing the process', async (t) => {
+  const first = startShim({ port: 0, env: { MUSE_SHIM_TOKEN: TOKEN } })
+  t.after(() => first.close())
+  await new Promise((resolve) => first.once('listening', resolve))
+  const port = first.address().port
+  const second = startShim({ port, env: { MUSE_SHIM_TOKEN: TOKEN } })
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  assert.equal(second.listening, false)
+  assert.equal(first.listening, true)
 })

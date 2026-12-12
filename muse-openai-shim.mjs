@@ -433,6 +433,17 @@ export function startShim({ port = PORT, host = HOST, env = process.env } = {}) 
     }
   })
 
+  // Bind failures (e.g. another OpenCode directory's MCP process already
+  // holds the shim port) are async 'error' events, not throws: without a
+  // handler they crash the whole MCP process. Degrade to MCP-only instead.
+  server.once('error', (err) => {
+    if (err && err.code === 'EADDRINUSE') {
+      log(`WARNING: HTTP shim disabled: port ${port} is already in use (another muse process owns it). MCP stdio remains available.`)
+    } else {
+      log('WARNING: HTTP shim disabled:', redactError(err))
+    }
+    if (process.argv.includes('--serve-only')) process.exitCode = 1
+  })
   server.listen(port, host, () => {
     log(`OpenAI shim listening on http://${host}:${port}/v1  (models: ${MODEL_IDS.join(', ')})`)
   })
